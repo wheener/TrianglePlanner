@@ -14,7 +14,6 @@ import { ROW_HEIGHT, type Dependency, type Resource, type Task } from '../types'
 
 interface GanttChartProps {
   tasks: Task[];
-  allTasks?: Task[];
   resources?: Resource[];
   projectDeadline?: string | null;
   scrollToTodayTrigger?: number;
@@ -25,12 +24,12 @@ interface GanttChartProps {
   onTaskClick: (id: number) => void;
   onCreateTaskAtDate?: (isoDate: string) => void;
   onContextMenuRequest?: (info: { x: number; y: number; task?: Task; dateIso?: string }) => void;
+  onTimelineMetrics?: (metrics: { timelineDays: Date[]; colWidth: number; scrollLeft: number; clientWidth: number }) => void;
   onLinkTasks: (predId: number, succId: number) => void;
   onZoomChange: (newLevel: string) => void;
   dependencies: Dependency[];
   showWeekends: boolean;
   showCriticalOnly: boolean;
-  showResourceLoad?: boolean;
 }
 
 const COLUMN_WIDTHS: Record<string, number> = {
@@ -60,7 +59,6 @@ function safeDateKey(dateStr: string | null | undefined): string | null {
 
 export const GanttChart: React.FC<GanttChartProps> = ({
   tasks,
-  allTasks,
   resources = [],
   projectDeadline,
   scrollToTodayTrigger = 0,
@@ -71,12 +69,12 @@ export const GanttChart: React.FC<GanttChartProps> = ({
   onTaskClick,
   onCreateTaskAtDate,
   onContextMenuRequest,
+  onTimelineMetrics,
   onLinkTasks,
   onZoomChange,
   dependencies,
   showWeekends,
   showCriticalOnly,
-  showResourceLoad = true,
 }) => {
   const chartRef = useRef<HTMLDivElement>(null);
   const gridBodyRef = useRef<HTMLDivElement>(null);
@@ -182,9 +180,6 @@ export const GanttChart: React.FC<GanttChartProps> = ({
   } | null>(null);
   const [viewport, setViewport] = useState({ scrollLeft: 0, clientWidth: 0 });
   const [emptyHover, setEmptyHover] = useState<{ x: number; y: number; dateIso: string } | null>(null);
-  const [resourceLoadHeight, setResourceLoadHeight] = useState(125);
-  const [resourceLoadCollapsed, setResourceLoadCollapsed] = useState(false);
-  const [activeInViewOnly, setActiveInViewOnly] = useState(true);
   const panRef = useRef<{
     startX: number;
     startY: number;
@@ -278,6 +273,15 @@ export const GanttChart: React.FC<GanttChartProps> = ({
     if (iso) onCreateTaskAtDate(iso);
   };
 
+  useEffect(() => {
+    onTimelineMetrics?.({
+      timelineDays,
+      colWidth,
+      scrollLeft: viewport.scrollLeft,
+      clientWidth: viewport.clientWidth,
+    });
+  }, [onTimelineMetrics, timelineDays, colWidth, viewport.scrollLeft, viewport.clientWidth]);
+
   const handleGridContextMenu = (e: React.MouseEvent) => {
     if (!onContextMenuRequest) return;
     e.preventDefault();
@@ -293,24 +297,6 @@ export const GanttChart: React.FC<GanttChartProps> = ({
     }
     const iso = dateFromClientX(e.clientX);
     onContextMenuRequest({ x: e.clientX, y: e.clientY, dateIso: iso ?? undefined });
-  };
-
-  const startResizeResourcePanel = (e: React.MouseEvent) => {
-    e.preventDefault();
-    e.stopPropagation();
-    const startY = e.clientY;
-    const startH = resourceLoadHeight;
-    const onMove = (ev: MouseEvent) => {
-      const next = Math.max(60, Math.min(340, startH + (startY - ev.clientY)));
-      setResourceLoadHeight(next);
-      setResourceLoadCollapsed(false);
-    };
-    const onUp = () => {
-      window.removeEventListener('mousemove', onMove);
-      window.removeEventListener('mouseup', onUp);
-    };
-    window.addEventListener('mousemove', onMove);
-    window.addEventListener('mouseup', onUp);
   };
 
   const handleMouseDown = (
@@ -508,59 +494,6 @@ export const GanttChart: React.FC<GanttChartProps> = ({
     if (!scroller) return;
     scroller.scrollTo({ left: Math.max(0, barLeft - scroller.clientWidth / 3), behavior: 'smooth' });
   };
-
-  // Resource Load Over Time (aligned 1:1 with timelineDays)
-  const loadTasks = allTasks ?? tasks;
-  const resourceLoadRows = useMemo(() => {
-    if (!showResourceLoad || resources.length === 0) return [];
-    const dayKeys = timelineDays.map(d => ({
-      key: format(d, 'yyyy-MM-dd'),
-      mon0: (d.getDay() + 6) % 7,
-    }));
-
-    return resources.map(res => {
-      const workDays = Math.max(1, Math.min(7, res.working_days_per_week || 5));
-      const resTasks = loadTasks.filter(
-        t => !t.is_parent && t.assignee_id === res.id && t.start_date && t.end_date
-      );
-      const cells = dayKeys.map(({ key, mon0 }) => {
-        const isWorkDay = mon0 < workDays;
-        let allocated = 0;
-        let demand = 0;
-        const active: string[] = [];
-
-        for (const t of resTasks) {
-          const alloc = t.daily_allocations?.[key] || 0;
-          allocated += alloc;
-          const sKey = safeDateKey(t.start_date);
-          const eKey = safeDateKey(t.end_date);
-          if (isWorkDay && sKey && eKey && sKey <= key && key <= eKey) {
-            active.push(t.title);
-            demand += t.stress || 0;
-          }
-        }
-        const load = demand > 1.01 ? demand : allocated;
-        return { key, isWorkDay, load, active };
-      });
-      return { resource: res, cells };
-    });
-  }, [showResourceLoad, resources, loadTasks, timelineDays]);
-
-  const displayedResourceLoadRows = useMemo(() => {
-    if (!activeInViewOnly || timelineDays.length === 0) return resourceLoadRows;
-    const firstCol = Math.max(0, Math.floor(viewport.scrollLeft / colWidth));
-    const lastCol = Math.min(
-      timelineDays.length - 1,
-      Math.ceil((viewport.scrollLeft + Math.max(viewport.clientWidth, colWidth)) / colWidth)
-    );
-    return resourceLoadRows.filter(row => {
-      for (let i = firstCol; i <= lastCol; i++) {
-        const c = row.cells[i];
-        if (c && (c.load > 0 || c.active.length > 0)) return true;
-      }
-      return false;
-    });
-  }, [resourceLoadRows, activeInViewOnly, viewport, colWidth, timelineDays.length]);
 
   const draggedDescendantIds = useMemo(() => {
     if (!dragPreview || !dragPreview.isParent) return new Set<number>();
@@ -874,102 +807,6 @@ export const GanttChart: React.FC<GanttChartProps> = ({
           )}
         </div>
       </div>
-
-      {showResourceLoad && resourceLoadRows.length > 0 && (
-        <div className="resource-load-panel" style={{ width: timelineDays.length * colWidth }}>
-          <div
-            className="resource-load-resizer"
-            onMouseDown={startResizeResourcePanel}
-            title="Drag to resize Resource Load panel"
-          />
-          <div className="resource-load-header">
-            <div className="resource-load-sticky-title">
-              <button
-                className="load-collapse-btn"
-                onClick={() => setResourceLoadCollapsed(c => !c)}
-                title={resourceLoadCollapsed ? 'Expand Resource Load' : 'Collapse Resource Load'}
-              >
-                {resourceLoadCollapsed ? '▴' : '▾'}
-              </button>
-              <span>
-                Resource Load ({displayedResourceLoadRows.length}/{resourceLoadRows.length})
-              </span>
-              <label className="load-filter-toggle">
-                <input
-                  type="checkbox"
-                  checked={activeInViewOnly}
-                  onChange={e => setActiveInViewOnly(e.target.checked)}
-                />{' '}
-                Active in view only
-              </label>
-              <span className="load-legend">
-                <i className="dot normal" /> &lt;85%
-                <i className="dot optimal" /> 85-100%
-                <i className="dot tight" /> 101-120%
-                <i className="dot overloaded" /> &gt;120%
-              </span>
-            </div>
-          </div>
-          {!resourceLoadCollapsed && (
-            <div className="resource-load-body" style={{ maxHeight: `${resourceLoadHeight}px` }}>
-              {displayedResourceLoadRows.length === 0 ? (
-                <div className="resource-load-empty">
-                  <span>No resources have active tasks in the current timeline view.</span>
-                </div>
-              ) : (
-                displayedResourceLoadRows.map(({ resource, cells }) => (
-                  <div key={resource.id} className="resource-load-row">
-                    <div
-                      className="resource-load-label"
-                      title={`${resource.name} (${resource.capacity_per_week}h / ${resource.working_days_per_week}d)`}
-                    >
-                      <span className="res-load-name">{resource.name}</span>
-                      <span className="res-load-cap">{resource.capacity_per_week}h/w</span>
-                    </div>
-                    <div className="resource-load-cells">
-                      {cells.map(cell => {
-                        const pct = Math.round(cell.load * 100);
-                        const level =
-                          pct === 0
-                            ? 'empty'
-                            : pct <= 85
-                              ? 'normal'
-                              : pct <= 100
-                                ? 'optimal'
-                                : pct <= 120
-                                  ? 'tight'
-                                  : 'overloaded';
-                        const tip =
-                          cell.active.length > 0
-                            ? `${resource.name} - ${cell.key}: ${pct}% (${cell.active.join(', ')})`
-                            : `${resource.name} - ${cell.key}: ${cell.isWorkDay ? `${pct}%` : 'Non-working day'}`;
-                        return (
-                          <div
-                            key={cell.key}
-                            className={`resource-load-cell ${!cell.isWorkDay ? 'non-working' : ''}`}
-                            style={{ width: colWidth }}
-                            title={tip}
-                          >
-                            {pct > 0 && (
-                              <div
-                                className={`resource-load-bar ${level}`}
-                                style={{ height: `${Math.min(100, Math.max(12, pct))}%` }}
-                              />
-                            )}
-                            {colWidth >= 45 && pct > 0 && (
-                              <span className={`resource-load-pct ${level}`}>{pct}%</span>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </div>
-                ))
-              )}
-            </div>
-          )}
-        </div>
-      )}
 
       {hoveredTask && (
         <div

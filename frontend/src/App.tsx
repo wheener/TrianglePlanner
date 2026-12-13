@@ -2,6 +2,7 @@ import React, { useState, useCallback, useMemo, useEffect, useRef } from 'react'
 import { addDays, differenceInCalendarDays, format, parseISO } from 'date-fns';
 import './App.css';
 import { GanttChart } from './components/GanttChart';
+import { ResourceLoadPanel } from './components/ResourceLoadPanel';
 import { TaskEditor } from './components/TaskEditor';
 import { TeamSettings } from './components/TeamSettings';
 import { JiraSettings } from './components/JiraSettings';
@@ -35,6 +36,12 @@ function App() {
   const [showWeekends, setShowWeekends] = useState(true);
   const [showCriticalOnly, setShowCriticalOnly] = useState(false);
   const [showResourceLoad, setShowResourceLoad] = useState(true);
+  const [timelineMetrics, setTimelineMetrics] = useState<{
+    timelineDays: Date[];
+    colWidth: number;
+    scrollLeft: number;
+    clientWidth: number;
+  }>({ timelineDays: [], colWidth: 100, scrollLeft: 0, clientWidth: 0 });
   const [editingTaskId, setEditingTaskId] = useState<number | null>(null);
   const [createTaskModal, setCreateTaskModal] = useState<{
     start: string;
@@ -1567,12 +1574,12 @@ function App() {
                     </div>
                   );
                 })}
+                <div className="explorer-bottom-spacer" />
               </div>
             </aside>
             <section className="gantt-view" ref={ganttRef} onScroll={syncScroll}>
               <GanttChart
                 tasks={visibleTasks}
-                allTasks={tasks}
                 resources={resources}
                 projectDeadline={activeProject?.deadline}
                 scrollToTodayTrigger={scrollToTodayTrigger}
@@ -1583,15 +1590,31 @@ function App() {
                 onTaskClick={id => setEditingTaskId(id)}
                 onCreateTaskAtDate={dateIso => openCreateTaskModal(null, dateIso)}
                 onContextMenuRequest={info => setContextMenu(info)}
+                onTimelineMetrics={setTimelineMetrics}
                 onLinkTasks={(p, s) => linkTasks(p, s, 1)}
                 onZoomChange={setZoomLevel}
                 showWeekends={showWeekends}
                 showCriticalOnly={showCriticalOnly}
-                showResourceLoad={showResourceLoad}
                 dependencies={visibleTasks.flatMap(t => t.dependencies || [])}
               />
             </section>
           </div>
+          {showResourceLoad && resources.length > 0 && timelineMetrics.timelineDays.length > 0 && (
+            <ResourceLoadPanel
+              tasks={tasks}
+              resources={resources}
+              timelineDays={timelineMetrics.timelineDays}
+              colWidth={timelineMetrics.colWidth}
+              explorerWidth={explorerWidth}
+              scrollLeft={timelineMetrics.scrollLeft}
+              viewportWidth={timelineMetrics.clientWidth}
+              onHorizontalScroll={left => {
+                if (ganttRef.current && Math.abs(ganttRef.current.scrollLeft - left) > 1) {
+                  ganttRef.current.scrollLeft = left;
+                }
+              }}
+            />
+          )}
         </div>
       </div>
 
