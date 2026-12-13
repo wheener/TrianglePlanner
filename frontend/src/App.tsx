@@ -1,11 +1,11 @@
 import React, { useState, useCallback, useMemo, useEffect, useRef } from 'react';
-import { addDays, format, parseISO } from 'date-fns';
+import { addDays, differenceInCalendarDays, format, parseISO } from 'date-fns';
 import './App.css';
 import { GanttChart } from './components/GanttChart';
 import { TaskEditor } from './components/TaskEditor';
 import { TeamSettings } from './components/TeamSettings';
 import { JiraSettings } from './components/JiraSettings';
-import { NewProjectModal, ReassignModal } from './components/SmallModals';
+import { CreateTaskModal, NewProjectModal, ReassignModal, type CreateTaskDraft } from './components/SmallModals';
 import { api, errorMessage, IS_STANDALONE } from './api';
 import { resetLocalWorkspace } from './localBackend';
 import type { Project, Resource, Task, TaskPatch, TaskStatus } from './types';
@@ -36,6 +36,17 @@ function App() {
   const [showCriticalOnly, setShowCriticalOnly] = useState(false);
   const [showResourceLoad, setShowResourceLoad] = useState(true);
   const [editingTaskId, setEditingTaskId] = useState<number | null>(null);
+  const [createTaskModal, setCreateTaskModal] = useState<{
+    start: string;
+    end: string;
+    parentTaskId: number | null;
+  } | null>(null);
+  const [contextMenu, setContextMenu] = useState<{
+    x: number;
+    y: number;
+    task?: Task;
+    dateIso?: string;
+  } | null>(null);
   const [zoomLevel, setZoomLevel] = useState('day');
   const [searchQuery, setSearchQuery] = useState('');
   const [assigneeFilter, setAssigneeFilter] = useState<number | null>(null);
@@ -144,13 +155,32 @@ function App() {
   }, []);
 
   useEffect(() => {
+    if (!contextMenu) return;
+    const close = () => setContextMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') close();
+    };
+    window.addEventListener('click', close);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('click', close);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [contextMenu]);
+
+  useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.key.toLowerCase() !== 'z') return;
       const target = e.target as HTMLElement | null;
       const isEditingField =
         target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable);
       const modalOpen =
-        editingTaskId !== null || showSettings || showJiraSettings || showNewProjectModal || reassignModalTarget !== null;
+        editingTaskId !== null ||
+        createTaskModal !== null ||
+        showSettings ||
+        showJiraSettings ||
+        showNewProjectModal ||
+        reassignModalTarget !== null;
       if (isEditingField || modalOpen) return;
       if (undoStackRef.current.length > 0) {
         e.preventDefault();
@@ -159,7 +189,7 @@ function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [performUndo, editingTaskId, showSettings, showJiraSettings, showNewProjectModal, reassignModalTarget]);
+  }, [performUndo, editingTaskId, createTaskModal, showSettings, showJiraSettings, showNewProjectModal, reassignModalTarget]);
 
   const refreshTasks = useCallback(async (projectId: number) => {
     const seq = ++reqSeqRef.current;
@@ -486,6 +516,130 @@ function App() {
 
     // F1: Send explicit `null` when moving back to the root level
     await updateTaskDetails(draggedId, { parent_task_id: targetId });
+  };
+
+  const openCreateTaskModal = (parentTaskId: number | null = null, startDateOverride?: string) => {
+    if (!activeProjectId) {
+      showToast('Create or select a project first.', 'error');
+      return;
+    }
+    const today = new Date();
+    const defaultDuration = activeProject?.default_task_duration_days ?? 10;
+    const parentTask = parentTaskId ? tasks.find(t => t.id === parentTaskId) : null;
+    const baseStartDate = startDateOverride ? parseISO(startDateOverride) : today;
+    const start = startDateOverride ?? parentTask?.start_date ?? format(today, 'yyyy-MM-dd');
+    const end = startDateOverride
+      ? format(addDays(baseStartDate, defaultDuration), 'yyyy-MM-dd')
+      : (parentTask?.end_date ?? format(addDays(today, defaultDuration), 'yyyy-MM-dd'));
+    setCreateTaskModal({ start, end, parentTaskId });
+  };
+
+  const submitCreateTask = async (draft: CreateTaskDraft) => {
+    if (!activeProjectId) return;
+    try {
+      const newTask = await api<Task>(`/projects/${activeProjectId}/tasks`, {
+        method: 'POST',
+        params: {
+          title: draft.title,
+          effort: draft.effort_hours,
+          start: draft.start_date,
+          end: draft.end_date,
+          parent_task_id: draft.parent_task_id ?? undefined,
+        },
+      });
+      await api(`/tasks/${newTask.id}`, {
+        method: 'PUT',
+        json: {
+          assignee_id: draft.assignee_id,
+          status: draft.status,
+          fixed_variable: draft.fixed_variable,
+        },
+      });
+      if (draft.parent_task_id) {
+        setCollapsedParents(prev => {
+          const next = new Set(prev);
+          next.delete(draft.parent_task_id!);
+          return next;
+        });
+      }
+      setCreateTaskModal(null);
+      await refreshTasks(activeProjectId);
+      focusTaskInGantt(newTask.id, true);
+    } catch (e) {
+      showToast(errorMessage(e), 'error');
+    }
+  };
+
+  const handleGanttTaskUpdate = async (id: number, newStart: string, newEnd: string) => {
+    const task = tasks.find(t => t.id === id);
+    if (!task) return;
+    if (!task.is_parent) {
+      await updateTaskDetails(id, { start_date: newStart, end_date: newEnd });
+      return;
+    }
+    if (!task.start_date || activeProjectId === null) return;
+    const deltaDays = differenceInCalendarDays(parseISO(newStart), parseISO(task.start_date));
+    if (deltaDays === 0) return;
+
+    // Collect all leaf descendants under this parent
+    const leafDescendants: Task[] = [];
+    const stack = [task.id];
+    const seen = new Set<number>();
+    while (stack.length > 0) {
+      const cur = stack.pop()!;
+      if (seen.has(cur)) continue;
+      seen.add(cur);
+      const kids = tasks.filter(t => t.parent_task_id === cur);
+      for (const k of kids) {
+        if (k.is_parent) stack.push(k.id);
+        else if (k.start_date && k.end_date) leafDescendants.push(k);
+      }
+    }
+    if (leafDescendants.length === 0) return;
+
+    const projectIdAtCall = activeProjectId;
+    const prevSnapshots = leafDescendants.map(l => ({
+      id: l.id,
+      start_date: l.start_date!,
+      end_date: l.end_date!,
+    }));
+
+    try {
+      await Promise.all(
+        leafDescendants.map(l =>
+          api(`/tasks/${l.id}`, {
+            method: 'PUT',
+            json: {
+              start_date: format(addDays(parseISO(l.start_date!), deltaDays), 'yyyy-MM-dd'),
+              end_date: format(addDays(parseISO(l.end_date!), deltaDays), 'yyyy-MM-dd'),
+            },
+          })
+        )
+      );
+      pushUndo({
+        label: `Move "${task.title}"`,
+        run: async () => {
+          await Promise.all(
+            prevSnapshots.map(s =>
+              api(`/tasks/${s.id}`, {
+                method: 'PUT',
+                json: { start_date: s.start_date, end_date: s.end_date },
+              })
+            )
+          );
+          await refreshTasks(projectIdAtCall);
+        },
+      });
+      await refreshTasks(activeProjectId);
+      showToast(
+        `Moved "${task.title}" (${leafDescendants.length} sub-tasks, ${deltaDays > 0 ? '+' : ''}${deltaDays}d).`,
+        'info',
+        true
+      );
+    } catch (e) {
+      showToast(errorMessage(e), 'error');
+      await refreshTasks(activeProjectId);
+    }
   };
 
   const addLocalTask = async (
@@ -1066,6 +1220,23 @@ function App() {
         />
       )}
 
+      {createTaskModal && (
+        <CreateTaskModal
+          initialStart={createTaskModal.start}
+          initialEnd={createTaskModal.end}
+          defaultEffort={activeProject?.default_task_effort ?? 20}
+          parentTaskId={createTaskModal.parentTaskId}
+          parentTitle={
+            createTaskModal.parentTaskId
+              ? tasks.find(t => t.id === createTaskModal.parentTaskId)?.title
+              : undefined
+          }
+          resources={resources}
+          onCreate={submitCreateTask}
+          onCancel={() => setCreateTaskModal(null)}
+        />
+      )}
+
       {editingTask && (
         <TaskEditor
           task={editingTask}
@@ -1307,6 +1478,10 @@ function App() {
                       key={task.id}
                       className={`tree-item ${draggingExplorerTask === task.id ? 'dragging' : ''}`}
                       onClick={() => handleExplorerRowClick(task)}
+                      onContextMenu={e => {
+                        e.preventDefault();
+                        setContextMenu({ x: e.clientX, y: e.clientY, task });
+                      }}
                       style={{ paddingLeft: `${depth * 18 + 8}px` }}
                       draggable
                       onDragStart={e => handleDragStart(e, task.id)}
@@ -1404,9 +1579,10 @@ function App() {
                 scrollToTaskTrigger={scrollToTaskTrigger}
                 highlightedTaskId={highlightedTaskId}
                 zoomLevel={zoomLevel}
-                onTaskUpdate={(id, s, e) => updateTaskDetails(id, { start_date: s, end_date: e })}
+                onTaskUpdate={handleGanttTaskUpdate}
                 onTaskClick={id => setEditingTaskId(id)}
-                onCreateTaskAtDate={dateIso => addLocalTask(null, dateIso, true)}
+                onCreateTaskAtDate={dateIso => openCreateTaskModal(null, dateIso)}
+                onContextMenuRequest={info => setContextMenu(info)}
                 onLinkTasks={(p, s) => linkTasks(p, s, 1)}
                 onZoomChange={setZoomLevel}
                 showWeekends={showWeekends}
@@ -1418,6 +1594,120 @@ function App() {
           </div>
         </div>
       </div>
+
+      {contextMenu && (
+        <div
+          className="custom-context-menu"
+          style={{
+            left: Math.max(8, Math.min(contextMenu.x, window.innerWidth - 210)),
+            top: Math.max(8, Math.min(contextMenu.y, window.innerHeight - 250)),
+          }}
+          onClick={e => e.stopPropagation()}
+        >
+          {contextMenu.task ? (
+            <>
+              <div className="context-menu-header">{contextMenu.task.title}</div>
+              <button
+                onClick={() => {
+                  setEditingTaskId(contextMenu.task!.id);
+                  setContextMenu(null);
+                }}
+              >
+                Edit Task
+              </button>
+              <button
+                onClick={() => {
+                  openCreateTaskModal(contextMenu.task!.id);
+                  setContextMenu(null);
+                }}
+              >
+                + Add Sub-task
+              </button>
+              <button
+                onClick={() => {
+                  focusTaskInGantt(contextMenu.task!.id, true);
+                  setContextMenu(null);
+                }}
+              >
+                ⌖ Focus in Timeline
+              </button>
+              {!contextMenu.task.is_parent && (contextMenu.task.is_illegal || contextMenu.task.stress > 1.0) && (
+                <button
+                  onClick={() => {
+                    const t = contextMenu.task!;
+                    setContextMenu(null);
+                    splitTask(t);
+                  }}
+                >
+                  ✂ Split Task
+                </button>
+              )}
+              <div className="context-menu-sep" />
+              <button
+                onClick={() => {
+                  const t = contextMenu.task!;
+                  const nextStatus: TaskStatus =
+                    t.status === 'DONE' ? 'TODO' : t.status === 'IN_PROGRESS' ? 'DONE' : 'IN_PROGRESS';
+                  setContextMenu(null);
+                  updateTaskDetails(t.id, { status: nextStatus });
+                }}
+              >
+                Status → {contextMenu.task.status === 'DONE' ? 'To Do' : contextMenu.task.status === 'IN_PROGRESS' ? 'Done' : 'In Progress'}
+              </button>
+              <div className="context-menu-sep" />
+              <button
+                className="danger"
+                onClick={() => {
+                  const id = contextMenu.task!.id;
+                  setContextMenu(null);
+                  deleteTask(id);
+                }}
+              >
+                Delete Task
+              </button>
+            </>
+          ) : (
+            <>
+              <div className="context-menu-header">
+                {contextMenu.dateIso ? `Timeline (${contextMenu.dateIso})` : 'Timeline'}
+              </div>
+              <button
+                onClick={() => {
+                  openCreateTaskModal(null, contextMenu.dateIso);
+                  setContextMenu(null);
+                }}
+              >
+                + New Task here
+              </button>
+              <button
+                onClick={() => {
+                  setScrollToTodayTrigger(n => n + 1);
+                  setContextMenu(null);
+                }}
+              >
+                Jump to Today
+              </button>
+              <div className="context-menu-sep" />
+              <button
+                onClick={() => {
+                  setShowResourceLoad(v => !v);
+                  setContextMenu(null);
+                }}
+              >
+                {showResourceLoad ? 'Hide Resource Load' : 'Show Resource Load'}
+              </button>
+              <button
+                onClick={() => {
+                  setShowWeekends(v => !v);
+                  setContextMenu(null);
+                }}
+              >
+                {showWeekends ? 'Hide Weekends' : 'Show Weekends'}
+              </button>
+            </>
+          )}
+        </div>
+      )}
 
       {toast && (
         <div className={`toast-notification toast-${toast.type}`} role="status">

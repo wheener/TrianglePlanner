@@ -2,6 +2,7 @@ import React, { useMemo, useState, useEffect, useRef } from 'react';
 import {
   format,
   addDays,
+  differenceInCalendarDays,
   startOfToday,
   eachDayOfInterval,
   addMonths,
@@ -23,6 +24,7 @@ interface GanttChartProps {
   onTaskUpdate: (id: number, newStart: string, newEnd: string) => void;
   onTaskClick: (id: number) => void;
   onCreateTaskAtDate?: (isoDate: string) => void;
+  onContextMenuRequest?: (info: { x: number; y: number; task?: Task; dateIso?: string }) => void;
   onLinkTasks: (predId: number, succId: number) => void;
   onZoomChange: (newLevel: string) => void;
   dependencies: Dependency[];
@@ -45,6 +47,7 @@ interface DragState {
   startY: number;
   originalStart: string;
   originalEnd: string;
+  isParent: boolean;
   hasMoved: boolean;
 }
 
@@ -67,6 +70,7 @@ export const GanttChart: React.FC<GanttChartProps> = ({
   onTaskUpdate,
   onTaskClick,
   onCreateTaskAtDate,
+  onContextMenuRequest,
   onLinkTasks,
   onZoomChange,
   dependencies,
@@ -158,7 +162,7 @@ export const GanttChart: React.FC<GanttChartProps> = ({
   const mouseDownCoord = useRef({ x: 0, y: 0 });
   const lastZoomTime = useRef(0);
   const dragRef = useRef<DragState | null>(null);
-  const previewRef = useRef<{ id: number; start: string; end: string } | null>(null);
+  const previewRef = useRef<{ id: number; start: string; end: string; deltaDays: number; isParent: boolean } | null>(null);
   const callbacksRef = useRef({ onTaskUpdate, onLinkTasks, colWidth, showWeekends, timelineDays, dayLookup });
   useEffect(() => {
     callbacksRef.current = { onTaskUpdate, onLinkTasks, colWidth, showWeekends, timelineDays, dayLookup };
@@ -169,9 +173,18 @@ export const GanttChart: React.FC<GanttChartProps> = ({
   const [hoveredTask, setHoveredTask] = useState<Task | null>(null);
   const [tooltipPos, setTooltipPos] = useState({ x: 0, y: 0 });
   const [currentMousePos, setMousePos] = useState({ x: 0, y: 0 });
-  const [dragPreview, setDragPreview] = useState<{ id: number; start: string; end: string } | null>(null);
+  const [dragPreview, setDragPreview] = useState<{
+    id: number;
+    start: string;
+    end: string;
+    deltaDays: number;
+    isParent: boolean;
+  } | null>(null);
   const [viewport, setViewport] = useState({ scrollLeft: 0, clientWidth: 0 });
   const [emptyHover, setEmptyHover] = useState<{ x: number; y: number; dateIso: string } | null>(null);
+  const [resourceLoadHeight, setResourceLoadHeight] = useState(125);
+  const [resourceLoadCollapsed, setResourceLoadCollapsed] = useState(false);
+  const [activeInViewOnly, setActiveInViewOnly] = useState(true);
   const panRef = useRef<{
     startX: number;
     startY: number;
@@ -265,6 +278,41 @@ export const GanttChart: React.FC<GanttChartProps> = ({
     if (iso) onCreateTaskAtDate(iso);
   };
 
+  const handleGridContextMenu = (e: React.MouseEvent) => {
+    if (!onContextMenuRequest) return;
+    e.preventDefault();
+    const target = e.target as HTMLElement;
+    const bar = target.closest('.task-bar');
+    if (bar) {
+      const tid = parseInt(bar.getAttribute('data-task-id') || '0', 10);
+      const task = tasks.find(t => t.id === tid);
+      if (task) {
+        onContextMenuRequest({ x: e.clientX, y: e.clientY, task });
+        return;
+      }
+    }
+    const iso = dateFromClientX(e.clientX);
+    onContextMenuRequest({ x: e.clientX, y: e.clientY, dateIso: iso ?? undefined });
+  };
+
+  const startResizeResourcePanel = (e: React.MouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const startY = e.clientY;
+    const startH = resourceLoadHeight;
+    const onMove = (ev: MouseEvent) => {
+      const next = Math.max(60, Math.min(340, startH + (startY - ev.clientY)));
+      setResourceLoadHeight(next);
+      setResourceLoadCollapsed(false);
+    };
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
   const handleMouseDown = (
     e: React.MouseEvent,
     id: number,
@@ -278,7 +326,7 @@ export const GanttChart: React.FC<GanttChartProps> = ({
     if (!sKey || !eKey) return;
 
     const task = tasks.find(t => t.id === id);
-    if (task?.is_parent && type !== 'link') return;
+    if (task?.is_parent && (type === 'resize-start' || type === 'resize-end')) return;
 
     movementRef.current = false;
     mouseDownCoord.current = { x: e.clientX, y: e.clientY };
@@ -289,6 +337,7 @@ export const GanttChart: React.FC<GanttChartProps> = ({
       startY: e.clientY,
       originalStart: sKey,
       originalEnd: eKey,
+      isParent: Boolean(task?.is_parent),
       hasMoved: false,
     };
     previewRef.current = null;
@@ -354,23 +403,24 @@ export const GanttChart: React.FC<GanttChartProps> = ({
         return format(visDays[nextIdx], 'yyyy-MM-dd');
       };
 
-      let nextPreview: { id: number; start: string; end: string } | null = null;
+      let nextPreview: { id: number; start: string; end: string; deltaDays: number; isParent: boolean } | null = null;
 
       if (drag.type === 'move') {
         const newStart = shiftDate(drag.originalStart, deltaCols);
         const newEnd = shiftDate(drag.originalEnd, deltaCols);
         if (newStart <= newEnd) {
-          nextPreview = { id: drag.id, start: newStart, end: newEnd };
+          const deltaDays = differenceInCalendarDays(parseISO(newStart), parseISO(drag.originalStart));
+          nextPreview = { id: drag.id, start: newStart, end: newEnd, deltaDays, isParent: drag.isParent };
         }
       } else if (drag.type === 'resize-start') {
         const newStart = shiftDate(drag.originalStart, deltaCols);
         if (newStart <= drag.originalEnd) {
-          nextPreview = { id: drag.id, start: newStart, end: drag.originalEnd };
+          nextPreview = { id: drag.id, start: newStart, end: drag.originalEnd, deltaDays: 0, isParent: false };
         }
       } else if (drag.type === 'resize-end') {
         const newEnd = shiftDate(drag.originalEnd, deltaCols);
         if (newEnd >= drag.originalStart) {
-          nextPreview = { id: drag.id, start: drag.originalStart, end: newEnd };
+          nextPreview = { id: drag.id, start: drag.originalStart, end: newEnd, deltaDays: 0, isParent: false };
         }
       }
 
@@ -496,6 +546,38 @@ export const GanttChart: React.FC<GanttChartProps> = ({
     });
   }, [showResourceLoad, resources, loadTasks, timelineDays]);
 
+  const displayedResourceLoadRows = useMemo(() => {
+    if (!activeInViewOnly || timelineDays.length === 0) return resourceLoadRows;
+    const firstCol = Math.max(0, Math.floor(viewport.scrollLeft / colWidth));
+    const lastCol = Math.min(
+      timelineDays.length - 1,
+      Math.ceil((viewport.scrollLeft + Math.max(viewport.clientWidth, colWidth)) / colWidth)
+    );
+    return resourceLoadRows.filter(row => {
+      for (let i = firstCol; i <= lastCol; i++) {
+        const c = row.cells[i];
+        if (c && (c.load > 0 || c.active.length > 0)) return true;
+      }
+      return false;
+    });
+  }, [resourceLoadRows, activeInViewOnly, viewport, colWidth, timelineDays.length]);
+
+  const draggedDescendantIds = useMemo(() => {
+    if (!dragPreview || !dragPreview.isParent) return new Set<number>();
+    const out = new Set<number>();
+    const stack = [dragPreview.id];
+    while (stack.length > 0) {
+      const cur = stack.pop()!;
+      for (const t of tasks) {
+        if (t.parent_task_id === cur && !out.has(t.id)) {
+          out.add(t.id);
+          stack.push(t.id);
+        }
+      }
+    }
+    return out;
+  }, [dragPreview, tasks]);
+
   return (
     <div className="gantt-chart" ref={chartRef}>
       <div className="gantt-timeline-header" style={{ width: timelineDays.length * colWidth }}>
@@ -541,6 +623,7 @@ export const GanttChart: React.FC<GanttChartProps> = ({
         style={{ width: timelineDays.length * colWidth, minHeight: '100%' }}
         onMouseDown={handleGridMouseDown}
         onDoubleClick={handleGridDoubleClick}
+        onContextMenu={handleGridContextMenu}
       >
         <div className="grid-lines">
           {timelineDays.map(day => {
@@ -645,8 +728,14 @@ export const GanttChart: React.FC<GanttChartProps> = ({
             }
 
             const preview = dragPreview?.id === task.id ? dragPreview : null;
-            const displayStart = preview?.start ?? sKey;
-            const displayEnd = preview?.end ?? eKey;
+            const childShift =
+              !preview && dragPreview?.isParent && dragPreview.deltaDays !== 0 && draggedDescendantIds.has(task.id)
+                ? dragPreview.deltaDays
+                : 0;
+            const displayStart =
+              preview?.start ?? (childShift ? format(addDays(parseISO(sKey), childShift), 'yyyy-MM-dd') : sKey);
+            const displayEnd =
+              preview?.end ?? (childShift ? format(addDays(parseISO(eKey), childShift), 'yyyy-MM-dd') : eKey);
             const left = getDatePosition(displayStart);
             const width = getTaskWidth(displayStart, displayEnd);
             const isOffLeft = viewport.clientWidth > 0 && left + width < viewport.scrollLeft + 8;
@@ -788,9 +877,31 @@ export const GanttChart: React.FC<GanttChartProps> = ({
 
       {showResourceLoad && resourceLoadRows.length > 0 && (
         <div className="resource-load-panel" style={{ width: timelineDays.length * colWidth }}>
+          <div
+            className="resource-load-resizer"
+            onMouseDown={startResizeResourcePanel}
+            title="Drag to resize Resource Load panel"
+          />
           <div className="resource-load-header">
             <div className="resource-load-sticky-title">
-              <span>Resource Load</span>
+              <button
+                className="load-collapse-btn"
+                onClick={() => setResourceLoadCollapsed(c => !c)}
+                title={resourceLoadCollapsed ? 'Expand Resource Load' : 'Collapse Resource Load'}
+              >
+                {resourceLoadCollapsed ? '▴' : '▾'}
+              </button>
+              <span>
+                Resource Load ({displayedResourceLoadRows.length}/{resourceLoadRows.length})
+              </span>
+              <label className="load-filter-toggle">
+                <input
+                  type="checkbox"
+                  checked={activeInViewOnly}
+                  onChange={e => setActiveInViewOnly(e.target.checked)}
+                />{' '}
+                Active in view only
+              </label>
               <span className="load-legend">
                 <i className="dot normal" /> &lt;85%
                 <i className="dot optimal" /> 85-100%
@@ -799,51 +910,64 @@ export const GanttChart: React.FC<GanttChartProps> = ({
               </span>
             </div>
           </div>
-          {resourceLoadRows.map(({ resource, cells }) => (
-            <div key={resource.id} className="resource-load-row">
-              <div className="resource-load-label" title={`${resource.name} (${resource.capacity_per_week}h / ${resource.working_days_per_week}d)`}>
-                <span className="res-load-name">{resource.name}</span>
-                <span className="res-load-cap">{resource.capacity_per_week}h/w</span>
-              </div>
-              <div className="resource-load-cells">
-                {cells.map(cell => {
-                  const pct = Math.round(cell.load * 100);
-                  const level =
-                    pct === 0
-                      ? 'empty'
-                      : pct <= 85
-                        ? 'normal'
-                        : pct <= 100
-                          ? 'optimal'
-                          : pct <= 120
-                            ? 'tight'
-                            : 'overloaded';
-                  const tip =
-                    cell.active.length > 0
-                      ? `${resource.name} - ${cell.key}: ${pct}% (${cell.active.join(', ')})`
-                      : `${resource.name} - ${cell.key}: ${cell.isWorkDay ? `${pct}%` : 'Non-working day'}`;
-                  return (
+          {!resourceLoadCollapsed && (
+            <div className="resource-load-body" style={{ maxHeight: `${resourceLoadHeight}px` }}>
+              {displayedResourceLoadRows.length === 0 ? (
+                <div className="resource-load-empty">
+                  <span>No resources have active tasks in the current timeline view.</span>
+                </div>
+              ) : (
+                displayedResourceLoadRows.map(({ resource, cells }) => (
+                  <div key={resource.id} className="resource-load-row">
                     <div
-                      key={cell.key}
-                      className={`resource-load-cell ${!cell.isWorkDay ? 'non-working' : ''}`}
-                      style={{ width: colWidth }}
-                      title={tip}
+                      className="resource-load-label"
+                      title={`${resource.name} (${resource.capacity_per_week}h / ${resource.working_days_per_week}d)`}
                     >
-                      {pct > 0 && (
-                        <div
-                          className={`resource-load-bar ${level}`}
-                          style={{ height: `${Math.min(100, Math.max(12, pct))}%` }}
-                        />
-                      )}
-                      {colWidth >= 45 && pct > 0 && (
-                        <span className={`resource-load-pct ${level}`}>{pct}%</span>
-                      )}
+                      <span className="res-load-name">{resource.name}</span>
+                      <span className="res-load-cap">{resource.capacity_per_week}h/w</span>
                     </div>
-                  );
-                })}
-              </div>
+                    <div className="resource-load-cells">
+                      {cells.map(cell => {
+                        const pct = Math.round(cell.load * 100);
+                        const level =
+                          pct === 0
+                            ? 'empty'
+                            : pct <= 85
+                              ? 'normal'
+                              : pct <= 100
+                                ? 'optimal'
+                                : pct <= 120
+                                  ? 'tight'
+                                  : 'overloaded';
+                        const tip =
+                          cell.active.length > 0
+                            ? `${resource.name} - ${cell.key}: ${pct}% (${cell.active.join(', ')})`
+                            : `${resource.name} - ${cell.key}: ${cell.isWorkDay ? `${pct}%` : 'Non-working day'}`;
+                        return (
+                          <div
+                            key={cell.key}
+                            className={`resource-load-cell ${!cell.isWorkDay ? 'non-working' : ''}`}
+                            style={{ width: colWidth }}
+                            title={tip}
+                          >
+                            {pct > 0 && (
+                              <div
+                                className={`resource-load-bar ${level}`}
+                                style={{ height: `${Math.min(100, Math.max(12, pct))}%` }}
+                              />
+                            )}
+                            {colWidth >= 45 && pct > 0 && (
+                              <span className={`resource-load-pct ${level}`}>{pct}%</span>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ))
+              )}
             </div>
-          ))}
+          )}
         </div>
       )}
 
