@@ -1,0 +1,782 @@
+import React, { useMemo, useState, useEffect, useRef } from 'react';
+import {
+  format,
+  addDays,
+  startOfToday,
+  eachDayOfInterval,
+  addMonths,
+  parseISO,
+  subDays,
+  isValid,
+} from 'date-fns';
+import { ROW_HEIGHT, type Dependency, type Resource, type Task } from '../types';
+
+interface GanttChartProps {
+  tasks: Task[];
+  resources?: Resource[];
+  projectDeadline?: string | null;
+  scrollToTodayTrigger?: number;
+  scrollToTaskTrigger?: { id: number; seq: number } | null;
+  highlightedTaskId?: number | null;
+  zoomLevel: string;
+  onTaskUpdate: (id: number, newStart: string, newEnd: string) => void;
+  onTaskClick: (id: number) => void;
+  onCreateTaskAtDate?: (isoDate: string) => void;
+  onLinkTasks: (predId: number, succId: number) => void;
+  onZoomChange: (newLevel: string) => void;
+  dependencies: Dependency[];
+  showWeekends: boolean;
+  showCriticalOnly: boolean;
+}
+
+const COLUMN_WIDTHS: Record<string, number> = {
+  day: 100,
+  week: 45,
+  month: 20,
+  year: 15,
+};
+
+interface DragState {
+  id: number;
+  type: 'move' | 'resize-start' | 'resize-end' | 'link';
+  startX: number;
+  startY: number;
+  originalStart: string;
+  originalEnd: string;
+  hasMoved: boolean;
+}
+
+function safeDateKey(dateStr: string | null | undefined): string | null {
+  if (!dateStr) return null;
+  const key = dateStr.split('T')[0];
+  const parsed = parseISO(key);
+  return isValid(parsed) ? key : null;
+}
+
+export const GanttChart: React.FC<GanttChartProps> = ({
+  tasks,
+  resources = [],
+  projectDeadline,
+  scrollToTodayTrigger = 0,
+  scrollToTaskTrigger = null,
+  highlightedTaskId = null,
+  zoomLevel,
+  onTaskUpdate,
+  onTaskClick,
+  onCreateTaskAtDate,
+  onLinkTasks,
+  onZoomChange,
+  dependencies,
+  showWeekends,
+  showCriticalOnly,
+}) => {
+  const chartRef = useRef<HTMLDivElement>(null);
+  const gridBodyRef = useRef<HTMLDivElement>(null);
+  const todayKey = useMemo(() => format(startOfToday(), 'yyyy-MM-dd'), []);
+  const deadlineKey = safeDateKey(projectDeadline);
+
+  // B4 & Q5: Ignore tasks with missing/invalid dates; parse with parseISO (local midnight)
+  const timelineRange = useMemo(() => {
+    const validDates: Date[] = [startOfToday()];
+    if (deadlineKey) validDates.push(parseISO(deadlineKey));
+    for (const t of tasks) {
+      const sKey = safeDateKey(t.start_date);
+      const eKey = safeDateKey(t.end_date);
+      if (sKey && eKey) {
+        validDates.push(parseISO(sKey), parseISO(eKey));
+      }
+    }
+    const minDate = new Date(Math.min(...validDates.map(d => d.getTime())));
+    const maxDate = new Date(Math.max(...validDates.map(d => d.getTime())));
+
+    return {
+      start: subDays(minDate, 14),
+      end: addMonths(maxDate, zoomLevel === 'year' ? 24 : 6),
+    };
+  }, [tasks, zoomLevel, deadlineKey]);
+
+  const startDate = timelineRange.start;
+  const endDate = timelineRange.end;
+  const colWidth = COLUMN_WIDTHS[zoomLevel] || 100;
+
+  // Q8: Precompute both visible timeline days and a cumulative O(1) lookup table for every calendar day
+  const { timelineDays, dayLookup } = useMemo(() => {
+    const allDays = eachDayOfInterval({ start: startDate, end: endDate });
+    const visible: Date[] = [];
+    // Maps 'yyyy-MM-dd' -> { leftIndex: column index for start edge, cumVisible: column index for end edge }
+    const lookup = new Map<string, { leftIndex: number; cumVisible: number; isVisible: boolean }>();
+    let visibleCount = 0;
+
+    for (const d of allDays) {
+      const isWeekend = d.getDay() === 0 || d.getDay() === 6;
+      const isVis = showWeekends || !isWeekend;
+      const key = format(d, 'yyyy-MM-dd');
+      const leftIndex = visibleCount;
+      if (isVis) {
+        visible.push(d);
+        visibleCount++;
+      }
+      lookup.set(key, {
+        leftIndex,
+        cumVisible: visibleCount,
+        isVisible: isVis,
+      });
+    }
+    return { timelineDays: visible, dayLookup: lookup };
+  }, [startDate, endDate, showWeekends]);
+
+  const getDatePosition = (dateStr: string | null | undefined): number => {
+    const key = safeDateKey(dateStr);
+    if (!key) return 0;
+    const entry = dayLookup.get(key);
+    if (entry) return Math.min(entry.leftIndex, Math.max(0, timelineDays.length - 1)) * colWidth;
+    const targetDate = parseISO(key);
+    if (targetDate < startDate) return 0;
+    return Math.max(0, timelineDays.length - 1) * colWidth;
+  };
+
+  const getDateEndPosition = (dateStr: string | null | undefined): number => {
+    const key = safeDateKey(dateStr);
+    if (!key) return colWidth;
+    const entry = dayLookup.get(key);
+    if (entry) return Math.max(1, entry.cumVisible) * colWidth;
+    const targetDate = parseISO(key);
+    if (targetDate < startDate) return colWidth;
+    return timelineDays.length * colWidth;
+  };
+
+  const getTaskWidth = (startStr: string | null | undefined, endStr: string | null | undefined): number => {
+    return Math.max(colWidth, getDateEndPosition(endStr) - getDatePosition(startStr));
+  };
+
+  // --- INTERACTION REFS (F10: avoid listener churn during drag) ---
+  const movementRef = useRef(false);
+  const mouseDownCoord = useRef({ x: 0, y: 0 });
+  const lastZoomTime = useRef(0);
+  const dragRef = useRef<DragState | null>(null);
+  const previewRef = useRef<{ id: number; start: string; end: string } | null>(null);
+  const callbacksRef = useRef({ onTaskUpdate, onLinkTasks, colWidth, showWeekends, timelineDays, dayLookup });
+  useEffect(() => {
+    callbacksRef.current = { onTaskUpdate, onLinkTasks, colWidth, showWeekends, timelineDays, dayLookup };
+  }, [onTaskUpdate, onLinkTasks, colWidth, showWeekends, timelineDays, dayLookup]);
+
+  const [isDragging, setIsDragging] = useState(false);
+  const [isPanning, setIsPanning] = useState(false);
+  const [hoveredTask, setHoveredTask] = useState<Task | null>(null);
+  const [tooltipPos, setTooltipPos] = useState({ x: 0, y: 0 });
+  const [currentMousePos, setMousePos] = useState({ x: 0, y: 0 });
+  const [dragPreview, setDragPreview] = useState<{ id: number; start: string; end: string } | null>(null);
+  const [viewport, setViewport] = useState({ scrollLeft: 0, clientWidth: 0 });
+  const [emptyHover, setEmptyHover] = useState<{ x: number; y: number; dateIso: string } | null>(null);
+  const panRef = useRef<{
+    startX: number;
+    startY: number;
+    origLeft: number;
+    origTop: number;
+    moved: boolean;
+  } | null>(null);
+  const justPannedRef = useRef(false);
+
+  const dateFromClientX = (clientX: number): string | null => {
+    const grid = gridBodyRef.current;
+    if (!grid || timelineDays.length === 0) return null;
+    const x = clientX - grid.getBoundingClientRect().left;
+    const colIdx = Math.max(0, Math.min(timelineDays.length - 1, Math.floor(x / colWidth)));
+    return format(timelineDays[colIdx], 'yyyy-MM-dd');
+  };
+
+  useEffect(() => {
+    const scroller = chartRef.current?.parentElement;
+    if (!scroller) return;
+    let rafId = 0;
+    const syncViewport = () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(() => {
+        setViewport(prev =>
+          prev.scrollLeft === scroller.scrollLeft && prev.clientWidth === scroller.clientWidth
+            ? prev
+            : { scrollLeft: scroller.scrollLeft, clientWidth: scroller.clientWidth }
+        );
+      });
+    };
+    syncViewport();
+    scroller.addEventListener('scroll', syncViewport, { passive: true });
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(syncViewport) : null;
+    ro?.observe(scroller);
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      scroller.removeEventListener('scroll', syncViewport);
+      ro?.disconnect();
+    };
+  }, [zoomLevel, showWeekends, tasks.length]);
+
+  const handleGridMouseDown = (e: React.MouseEvent) => {
+    if (e.button !== 0 && e.button !== 1) return;
+    const target = e.target as HTMLElement;
+    if (target.closest('.task-bar') || target.closest('.offscreen-chip')) return;
+    const scroller = chartRef.current?.parentElement;
+    if (!scroller) return;
+    if (e.button === 1) e.preventDefault();
+    panRef.current = {
+      startX: e.clientX,
+      startY: e.clientY,
+      origLeft: scroller.scrollLeft,
+      origTop: scroller.scrollTop,
+      moved: false,
+    };
+    justPannedRef.current = false;
+
+    const onMove = (ev: MouseEvent) => {
+      const p = panRef.current;
+      if (!p) return;
+      const dx = ev.clientX - p.startX;
+      const dy = ev.clientY - p.startY;
+      if (!p.moved && Math.hypot(dx, dy) > 4) {
+        p.moved = true;
+        justPannedRef.current = true;
+        setIsPanning(true);
+      }
+      if (p.moved) {
+        scroller.scrollLeft = p.origLeft - dx;
+        scroller.scrollTop = p.origTop - dy;
+      }
+    };
+
+    const onUp = () => {
+      panRef.current = null;
+      setIsPanning(false);
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
+  const handleGridDoubleClick = (e: React.MouseEvent) => {
+    if (!onCreateTaskAtDate) return;
+    const target = e.target as HTMLElement;
+    if (target.closest('.task-bar') || target.closest('.offscreen-chip') || target.closest('.gantt-empty-add-zone')) return;
+    const iso = dateFromClientX(e.clientX);
+    if (iso) onCreateTaskAtDate(iso);
+  };
+
+  const handleMouseDown = (
+    e: React.MouseEvent,
+    id: number,
+    type: 'move' | 'resize-start' | 'resize-end' | 'link',
+    start_date: string | null,
+    end_date: string | null
+  ) => {
+    e.stopPropagation();
+    const sKey = safeDateKey(start_date);
+    const eKey = safeDateKey(end_date);
+    if (!sKey || !eKey) return;
+
+    const task = tasks.find(t => t.id === id);
+    if (task?.is_parent && type !== 'link') return;
+
+    movementRef.current = false;
+    mouseDownCoord.current = { x: e.clientX, y: e.clientY };
+    dragRef.current = {
+      id,
+      type,
+      startX: e.clientX,
+      startY: e.clientY,
+      originalStart: sKey,
+      originalEnd: eKey,
+      hasMoved: false,
+    };
+    previewRef.current = null;
+    setMousePos({ x: e.clientX, y: e.clientY });
+    setIsDragging(true);
+  };
+
+  useEffect(() => {
+    const handleWheel = (e: WheelEvent) => {
+      if (e.ctrlKey) {
+        e.preventDefault();
+        const now = Date.now();
+        if (now - lastZoomTime.current < 800) return;
+
+        const levels = ['day', 'week', 'month', 'year'];
+        const currentIdx = levels.indexOf(zoomLevel);
+        if (e.deltaY < 0 && currentIdx > 0) {
+          onZoomChange(levels[currentIdx - 1]);
+          lastZoomTime.current = now;
+        } else if (e.deltaY > 0 && currentIdx < levels.length - 1) {
+          onZoomChange(levels[currentIdx + 1]);
+          lastZoomTime.current = now;
+        }
+      }
+    };
+    const div = chartRef.current;
+    if (div) div.addEventListener('wheel', handleWheel, { passive: false });
+    return () => div?.removeEventListener('wheel', handleWheel);
+  }, [zoomLevel, onZoomChange]);
+
+  // F10: Bound once while `isDragging` is true
+  useEffect(() => {
+    if (!isDragging) return;
+
+    const handleMouseMove = (e: MouseEvent) => {
+      const drag = dragRef.current;
+      if (!drag) return;
+      const { colWidth: cw, showWeekends: weekendsVisible, timelineDays: visDays, dayLookup: lookup } =
+        callbacksRef.current;
+
+      const deltaX = e.clientX - drag.startX;
+      if (Math.abs(deltaX) > 2 && !drag.hasMoved) {
+        movementRef.current = true;
+        drag.hasMoved = true;
+      }
+
+      if (drag.type === 'link') {
+        setMousePos({ x: e.clientX, y: e.clientY });
+        return;
+      }
+
+      const deltaCols = Math.round(deltaX / cw);
+      const shiftDate = (isoDate: string, cols: number): string => {
+        if (weekendsVisible || visDays.length === 0) {
+          return format(addDays(parseISO(isoDate), cols), 'yyyy-MM-dd');
+        }
+        const entry = lookup.get(isoDate);
+        if (!entry) {
+          return format(addDays(parseISO(isoDate), cols), 'yyyy-MM-dd');
+        }
+        const baseIdx = Math.min(entry.leftIndex, visDays.length - 1);
+        const nextIdx = Math.max(0, Math.min(visDays.length - 1, baseIdx + cols));
+        return format(visDays[nextIdx], 'yyyy-MM-dd');
+      };
+
+      let nextPreview: { id: number; start: string; end: string } | null = null;
+
+      if (drag.type === 'move') {
+        const newStart = shiftDate(drag.originalStart, deltaCols);
+        const newEnd = shiftDate(drag.originalEnd, deltaCols);
+        if (newStart <= newEnd) {
+          nextPreview = { id: drag.id, start: newStart, end: newEnd };
+        }
+      } else if (drag.type === 'resize-start') {
+        const newStart = shiftDate(drag.originalStart, deltaCols);
+        if (newStart <= drag.originalEnd) {
+          nextPreview = { id: drag.id, start: newStart, end: drag.originalEnd };
+        }
+      } else if (drag.type === 'resize-end') {
+        const newEnd = shiftDate(drag.originalEnd, deltaCols);
+        if (newEnd >= drag.originalStart) {
+          nextPreview = { id: drag.id, start: drag.originalStart, end: newEnd };
+        }
+      }
+
+      if (
+        nextPreview &&
+        (!previewRef.current ||
+          previewRef.current.start !== nextPreview.start ||
+          previewRef.current.end !== nextPreview.end)
+      ) {
+        previewRef.current = nextPreview;
+        setDragPreview(nextPreview);
+      }
+    };
+
+    const handleMouseUp = (e: MouseEvent) => {
+      const drag = dragRef.current;
+      const preview = previewRef.current;
+      const { onTaskUpdate: updateFn, onLinkTasks: linkFn } = callbacksRef.current;
+
+      if (drag?.type === 'link') {
+        const targetElement = document.elementFromPoint(e.clientX, e.clientY);
+        const taskBar = targetElement?.closest('.task-bar');
+        if (taskBar) {
+          const succId = parseInt(taskBar.getAttribute('data-task-id') || '0', 10);
+          if (succId && succId !== drag.id) {
+            linkFn(drag.id, succId);
+          }
+        }
+      } else if (preview && drag?.hasMoved && (preview.start !== drag.originalStart || preview.end !== drag.originalEnd)) {
+        updateFn(preview.id, preview.start, preview.end);
+      }
+
+      dragRef.current = null;
+      previewRef.current = null;
+      setDragPreview(null);
+      setIsDragging(false);
+    };
+
+    window.addEventListener('mousemove', handleMouseMove);
+    window.addEventListener('mouseup', handleMouseUp);
+    return () => {
+      window.removeEventListener('mousemove', handleMouseMove);
+      window.removeEventListener('mouseup', handleMouseUp);
+    };
+  }, [isDragging]);
+
+  const halfRow = ROW_HEIGHT / 2;
+  const todayX = dayLookup.has(todayKey) ? getDatePosition(todayKey) + colWidth / 2 : null;
+  const deadlineX = deadlineKey && dayLookup.has(deadlineKey) ? getDateEndPosition(deadlineKey) : null;
+  const todayXRef = useRef<number | null>(todayX);
+  useEffect(() => {
+    todayXRef.current = todayX;
+  }, [todayX]);
+
+  useEffect(() => {
+    const x = todayXRef.current;
+    if (!scrollToTodayTrigger || x === null) return;
+    const scroller = chartRef.current?.parentElement;
+    if (scroller) {
+      scroller.scrollTo({ left: Math.max(0, x - scroller.clientWidth / 3), behavior: 'smooth' });
+    }
+  }, [scrollToTodayTrigger]);
+
+  const scrollToTaskRef = useRef({ tasks, getDatePosition });
+  useEffect(() => {
+    scrollToTaskRef.current = { tasks, getDatePosition };
+  });
+
+  useEffect(() => {
+    if (!scrollToTaskTrigger) return;
+    const { tasks: list, getDatePosition: posFn } = scrollToTaskRef.current;
+    const rowIdx = list.findIndex(t => t.id === scrollToTaskTrigger.id);
+    if (rowIdx === -1) return;
+    const task = list[rowIdx];
+    const scroller = chartRef.current?.parentElement;
+    if (!scroller) return;
+    const targetLeft = task.start_date ? Math.max(0, posFn(task.start_date) - scroller.clientWidth / 3) : scroller.scrollLeft;
+    const targetTop = Math.max(0, rowIdx * ROW_HEIGHT - scroller.clientHeight / 3);
+    scroller.scrollTo({ left: targetLeft, top: targetTop, behavior: 'smooth' });
+  }, [scrollToTaskTrigger]);
+
+  const scrollToBar = (barLeft: number, e: React.MouseEvent) => {
+    e.stopPropagation();
+    const scroller = chartRef.current?.parentElement;
+    if (!scroller) return;
+    scroller.scrollTo({ left: Math.max(0, barLeft - scroller.clientWidth / 3), behavior: 'smooth' });
+  };
+
+  return (
+    <div className="gantt-chart" ref={chartRef}>
+      <div className="gantt-timeline-header" style={{ width: timelineDays.length * colWidth }}>
+        {timelineDays.map(day => {
+          const isSunday = day.getDay() === 0;
+          const isMonthStart = day.getDate() === 1;
+          const isYearStart = isMonthStart && day.getMonth() === 0;
+          const isToday = format(day, 'yyyy-MM-dd') === todayKey;
+          return (
+            <div
+              key={day.toISOString()}
+              className={`timeline-col-header ${isSunday ? 'week-start' : ''} ${isMonthStart ? 'month-start' : ''} ${isYearStart ? 'year-start' : ''} ${isToday ? 'today-col-header' : ''}`}
+              style={{ width: colWidth }}
+            >
+              <div className="date-text">
+                {zoomLevel === 'day' && <span className="weekday-text">{format(day, 'EEE')}</span>}
+                <span className="day-number">
+                  {zoomLevel === 'day'
+                    ? format(day, 'MMM d')
+                    : zoomLevel === 'week'
+                      ? day.getDay() === 1
+                        ? `W${format(day, 'w')} ${format(day, 'MMM d')}`
+                        : ''
+                      : zoomLevel === 'month'
+                        ? day.getDate() === 1
+                          ? format(day, 'MMM')
+                          : ''
+                        : day.getDate() === 1 && day.getMonth() === 0
+                          ? format(day, 'yyyy')
+                          : day.getDate() === 1
+                            ? format(day, 'MMM')
+                            : ''}
+                </span>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
+      <div
+        className={`gantt-grid-body ${isPanning ? 'panning' : ''}`}
+        ref={gridBodyRef}
+        style={{ width: timelineDays.length * colWidth, minHeight: '100%' }}
+        onMouseDown={handleGridMouseDown}
+        onDoubleClick={handleGridDoubleClick}
+      >
+        <div className="grid-lines">
+          {timelineDays.map(day => {
+            const isSunday = day.getDay() === 0;
+            const isMonthStart = day.getDate() === 1;
+            const isYearStart = isMonthStart && day.getMonth() === 0;
+            const isWeekend = day.getDay() === 0 || day.getDay() === 6;
+            return (
+              <div
+                key={`line-${day.toISOString()}`}
+                className={`grid-line ${isSunday ? 'week-start' : ''} ${isMonthStart ? 'month-start' : ''} ${isYearStart ? 'year-start' : ''} ${isWeekend ? 'sunday-bg' : ''}`}
+                style={{ width: colWidth }}
+              />
+            );
+          })}
+        </div>
+
+        <svg
+          className="gantt-svg-overlay"
+          style={{ width: '100%', height: '100%', pointerEvents: 'none', position: 'absolute', top: 0, left: 0, zIndex: 15 }}
+        >
+          <defs>
+            <marker id="arrowhead" markerWidth="10" markerHeight="7" refX="10" refY="3.5" orientation="auto">
+              <polygon points="0 0, 10 3.5, 0 7" fill="#999" />
+            </marker>
+            <marker id="arrowhead-red" markerWidth="10" markerHeight="7" refX="10" refY="3.5" orientation="auto">
+              <polygon points="0 0, 10 3.5, 0 7" fill="var(--danger-color)" />
+            </marker>
+          </defs>
+          {dependencies.map((dep, idx) => {
+            const pred = tasks.find(t => t.id === dep.predecessor_id);
+            const succ = tasks.find(t => t.id === dep.successor_id);
+            if (!pred || !succ || !pred.end_date || !succ.start_date) return null;
+
+            const predIdx = tasks.indexOf(pred);
+            const succIdx = tasks.indexOf(succ);
+
+            const startX = getDateEndPosition(pred.end_date);
+            const startY = predIdx * ROW_HEIGHT + halfRow;
+            const endX = getDatePosition(succ.start_date);
+            const endY = succIdx * ROW_HEIGHT + halfRow;
+
+            // F12: Single finish-to-start violation definition from backend (fallback: succ.start <= pred.end)
+            const isViolation =
+              dep.is_violation ?? parseISO(succ.start_date.split('T')[0]) <= parseISO(pred.end_date.split('T')[0]);
+            const isCriticalLink = Boolean(pred.is_critical && succ.is_critical);
+
+            return (
+              <path
+                key={`${dep.predecessor_id}-${dep.successor_id}-${idx}`}
+                d={`M ${startX} ${startY} L ${startX + 10} ${startY} L ${startX + 10} ${endY} L ${endX} ${endY}`}
+                fill="none"
+                stroke={isViolation || isCriticalLink ? 'var(--danger-color)' : '#ccc'}
+                strokeWidth={isViolation || isCriticalLink ? 2 : 1.5}
+                markerEnd={`url(#${isViolation || isCriticalLink ? 'arrowhead-red' : 'arrowhead'})`}
+                style={{ opacity: isCriticalLink || isViolation ? 1 : 0.5 }}
+              />
+            );
+          })}
+          {isDragging && dragRef.current?.type === 'link' && gridBodyRef.current && (
+            <line
+              x1={getDateEndPosition(dragRef.current.originalEnd)}
+              y1={tasks.findIndex(t => t.id === dragRef.current?.id) * ROW_HEIGHT + halfRow}
+              x2={currentMousePos.x - gridBodyRef.current.getBoundingClientRect().left}
+              y2={currentMousePos.y - gridBodyRef.current.getBoundingClientRect().top}
+              stroke="var(--accent-color)"
+              strokeWidth={2}
+              strokeDasharray="4 4"
+            />
+          )}
+          {todayX !== null && (
+            <line
+              x1={todayX}
+              y1={0}
+              x2={todayX}
+              y2="100%"
+              stroke="#6366f1"
+              strokeWidth={1.5}
+              strokeDasharray="4 3"
+              style={{ opacity: 0.75 }}
+            />
+          )}
+          {deadlineX !== null && (
+            <line
+              x1={deadlineX}
+              y1={0}
+              x2={deadlineX}
+              y2="100%"
+              stroke="var(--danger-color)"
+              strokeWidth={2}
+              strokeDasharray="6 4"
+            />
+          )}
+        </svg>
+
+        <div className="task-rows">
+          {tasks.map(task => {
+            const sKey = safeDateKey(task.start_date);
+            const eKey = safeDateKey(task.end_date);
+            if (!sKey || !eKey || sKey > eKey) {
+              return <div key={task.id} className="task-row" />;
+            }
+
+            const preview = dragPreview?.id === task.id ? dragPreview : null;
+            const displayStart = preview?.start ?? sKey;
+            const displayEnd = preview?.end ?? eKey;
+            const left = getDatePosition(displayStart);
+            const width = getTaskWidth(displayStart, displayEnd);
+            const isOffLeft = viewport.clientWidth > 0 && left + width < viewport.scrollLeft + 8;
+            const isOffRight = viewport.clientWidth > 0 && left > viewport.scrollLeft + viewport.clientWidth - 8;
+
+            return (
+              <div key={task.id} className="task-row">
+                {isOffLeft && (
+                  <button
+                    className="offscreen-chip left"
+                    style={{ left: `${viewport.scrollLeft + 8}px` }}
+                    onClick={e => scrollToBar(left, e)}
+                    title={`Jump to "${task.title}" (${displayStart})`}
+                  >
+                    ← {task.title}
+                  </button>
+                )}
+                {isOffRight && (
+                  <button
+                    className="offscreen-chip right"
+                    style={{ left: `${viewport.scrollLeft + viewport.clientWidth - 12}px` }}
+                    onClick={e => scrollToBar(left, e)}
+                    title={`Jump to "${task.title}" (${displayStart})`}
+                  >
+                    {task.title} →
+                  </button>
+                )}
+                <div
+                  className={`task-bar ${task.is_parent ? 'parent-bar' : ''} ${task.stress > 1.1 ? 'stressed' : ''} ${task.is_illegal ? 'illegal' : ''} ${task.is_critical ? 'critical' : ''} ${highlightedTaskId === task.id ? 'highlighted' : ''}`}
+                  style={{
+                    left: `${left}px`,
+                    width: `${width}px`,
+                    opacity: showCriticalOnly && !task.is_critical ? 0.3 : 1,
+                  }}
+                  data-task-id={task.id}
+                  onMouseDown={e => handleMouseDown(e, task.id, 'move', sKey, eKey)}
+                  onMouseUp={e => {
+                    const dist = Math.hypot(e.clientX - mouseDownCoord.current.x, e.clientY - mouseDownCoord.current.y);
+                    if (dist < 4 && !movementRef.current) {
+                      onTaskClick(task.id);
+                    }
+                  }}
+                  onMouseEnter={e => {
+                    if (isDragging) return;
+                    setHoveredTask(task);
+                    setTooltipPos({ x: e.clientX, y: e.clientY });
+                  }}
+                  onMouseMove={e => {
+                    if (isDragging) return;
+                    setTooltipPos({ x: e.clientX, y: e.clientY });
+                  }}
+                  onMouseLeave={() => setHoveredTask(null)}
+                >
+                  <div className="daily-progress-container">
+                    {zoomLevel === 'day' &&
+                      !task.is_parent &&
+                      eachDayOfInterval({ start: parseISO(displayStart), end: parseISO(displayEnd) }).map(day => {
+                        const dateStr = format(day, 'yyyy-MM-dd');
+                        const allocation = task.daily_allocations?.[dateStr] || 0;
+                        if (!showWeekends && (day.getDay() === 0 || day.getDay() === 6)) return null;
+                        return (
+                          <div
+                            key={dateStr}
+                            className={`progress-day ${allocation === 0 ? 'halted' : ''}`}
+                            style={{
+                              width: colWidth,
+                              height: `${allocation * 100}%`,
+                            }}
+                          />
+                        );
+                      })}
+                  </div>
+                  <span className="task-label">{width > 60 ? task.title : ''}</span>
+                  <div
+                    className="link-handle"
+                    onMouseDown={e => handleMouseDown(e, task.id, 'link', sKey, eKey)}
+                    title="Drag to link"
+                  />
+                  {!task.is_parent && (
+                    <>
+                      <div
+                        className="resize-handle start"
+                        onMouseDown={e => handleMouseDown(e, task.id, 'resize-start', sKey, eKey)}
+                      />
+                      <div
+                        className="resize-handle end"
+                        onMouseDown={e => handleMouseDown(e, task.id, 'resize-end', sKey, eKey)}
+                      />
+                    </>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+          {onCreateTaskAtDate && (
+            <div
+              className="gantt-empty-add-zone"
+              onMouseMove={e => {
+                if (isPanning || isDragging) {
+                  setEmptyHover(null);
+                  return;
+                }
+                const grid = gridBodyRef.current;
+                const iso = dateFromClientX(e.clientX);
+                if (!grid || !iso) return;
+                const rect = grid.getBoundingClientRect();
+                setEmptyHover({
+                  x: e.clientX - rect.left,
+                  y: e.clientY - rect.top - tasks.length * ROW_HEIGHT,
+                  dateIso: iso,
+                });
+              }}
+              onMouseLeave={() => setEmptyHover(null)}
+              onClick={e => {
+                if (justPannedRef.current) {
+                  justPannedRef.current = false;
+                  return;
+                }
+                const iso = dateFromClientX(e.clientX);
+                if (iso) onCreateTaskAtDate(iso);
+              }}
+              title="Click empty area to add a task at this date"
+            >
+              {emptyHover && !isPanning && !isDragging && (
+                <div
+                  className="gantt-ghost-add"
+                  style={{
+                    left: `${Math.max(8, emptyHover.x + 10)}px`,
+                    top: `${Math.max(6, emptyHover.y - 14)}px`,
+                  }}
+                >
+                  + New task ({emptyHover.dateIso})
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {hoveredTask && (
+        <div
+          className="gantt-tooltip"
+          style={{
+            left: Math.max(8, Math.min(tooltipPos.x + 15, window.innerWidth - 276)),
+            top: Math.max(8, Math.min(tooltipPos.y + 15, window.innerHeight - 130)),
+          }}
+        >
+          <div style={{ fontWeight: 700, marginBottom: '4px', display: 'flex', justifyContent: 'space-between', gap: '8px' }}>
+            <span>{hoveredTask.title}</span>
+            <span style={{ opacity: 0.75, fontSize: '0.65rem' }}>{hoveredTask.status ?? 'TODO'}</span>
+          </div>
+          <div style={{ fontSize: '0.7rem', opacity: 0.85 }}>
+            {hoveredTask.start_date} → {hoveredTask.end_date}
+          </div>
+          <div style={{ fontSize: '0.7rem', opacity: 0.85, marginTop: '2px' }}>
+            Effort: <b>{hoveredTask.effort_hours}h</b>
+            {!hoveredTask.is_parent && (
+              <>
+                {' · '}Assignee:{' '}
+                <b>{resources.find(r => r.id === hoveredTask.assignee_id)?.name ?? 'Unassigned'}</b>
+                {' · '}Load: <b>{Math.round((hoveredTask.stress || 0) * 100)}%</b>
+              </>
+            )}
+          </div>
+          {hoveredTask.is_illegal && (
+            <div style={{ color: '#fca5a5', fontSize: '0.7rem', marginTop: '4px', fontWeight: 600 }}>
+              ⚠️ {hoveredTask.illegal_reason || 'Constraint violation'}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+};

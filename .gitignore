@@ -1,0 +1,21 @@
+# Dependencies & virtualenvs
+node_modules/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# Build outputs & local runtime artifacts
+frontend/dist/
+frontend/test-results/
+backend/dist/
+backend/build/
+backend/static/
+*.db
+*.log
+*.lnk
+
+# Test & editor caches
+.pytest_cache/
+.DS_Store
+Thumbs.db
