@@ -13,6 +13,7 @@ import { ROW_HEIGHT, type Dependency, type Resource, type Task } from '../types'
 
 interface GanttChartProps {
   tasks: Task[];
+  allTasks?: Task[];
   resources?: Resource[];
   projectDeadline?: string | null;
   scrollToTodayTrigger?: number;
@@ -27,6 +28,7 @@ interface GanttChartProps {
   dependencies: Dependency[];
   showWeekends: boolean;
   showCriticalOnly: boolean;
+  showResourceLoad?: boolean;
 }
 
 const COLUMN_WIDTHS: Record<string, number> = {
@@ -55,6 +57,7 @@ function safeDateKey(dateStr: string | null | undefined): string | null {
 
 export const GanttChart: React.FC<GanttChartProps> = ({
   tasks,
+  allTasks,
   resources = [],
   projectDeadline,
   scrollToTodayTrigger = 0,
@@ -69,6 +72,7 @@ export const GanttChart: React.FC<GanttChartProps> = ({
   dependencies,
   showWeekends,
   showCriticalOnly,
+  showResourceLoad = true,
 }) => {
   const chartRef = useRef<HTMLDivElement>(null);
   const gridBodyRef = useRef<HTMLDivElement>(null);
@@ -455,6 +459,43 @@ export const GanttChart: React.FC<GanttChartProps> = ({
     scroller.scrollTo({ left: Math.max(0, barLeft - scroller.clientWidth / 3), behavior: 'smooth' });
   };
 
+  // Resource Load Over Time (aligned 1:1 with timelineDays)
+  const loadTasks = allTasks ?? tasks;
+  const resourceLoadRows = useMemo(() => {
+    if (!showResourceLoad || resources.length === 0) return [];
+    const dayKeys = timelineDays.map(d => ({
+      key: format(d, 'yyyy-MM-dd'),
+      mon0: (d.getDay() + 6) % 7,
+    }));
+
+    return resources.map(res => {
+      const workDays = Math.max(1, Math.min(7, res.working_days_per_week || 5));
+      const resTasks = loadTasks.filter(
+        t => !t.is_parent && t.assignee_id === res.id && t.start_date && t.end_date
+      );
+      const cells = dayKeys.map(({ key, mon0 }) => {
+        const isWorkDay = mon0 < workDays;
+        let allocated = 0;
+        let demand = 0;
+        const active: string[] = [];
+
+        for (const t of resTasks) {
+          const alloc = t.daily_allocations?.[key] || 0;
+          allocated += alloc;
+          const sKey = safeDateKey(t.start_date);
+          const eKey = safeDateKey(t.end_date);
+          if (isWorkDay && sKey && eKey && sKey <= key && key <= eKey) {
+            active.push(t.title);
+            demand += t.stress || 0;
+          }
+        }
+        const load = demand > 1.01 ? demand : allocated;
+        return { key, isWorkDay, load, active };
+      });
+      return { resource: res, cells };
+    });
+  }, [showResourceLoad, resources, loadTasks, timelineDays]);
+
   return (
     <div className="gantt-chart" ref={chartRef}>
       <div className="gantt-timeline-header" style={{ width: timelineDays.length * colWidth }}>
@@ -744,6 +785,67 @@ export const GanttChart: React.FC<GanttChartProps> = ({
           )}
         </div>
       </div>
+
+      {showResourceLoad && resourceLoadRows.length > 0 && (
+        <div className="resource-load-panel" style={{ width: timelineDays.length * colWidth }}>
+          <div className="resource-load-header">
+            <div className="resource-load-sticky-title">
+              <span>Resource Load</span>
+              <span className="load-legend">
+                <i className="dot normal" /> &lt;85%
+                <i className="dot optimal" /> 85-100%
+                <i className="dot tight" /> 101-120%
+                <i className="dot overloaded" /> &gt;120%
+              </span>
+            </div>
+          </div>
+          {resourceLoadRows.map(({ resource, cells }) => (
+            <div key={resource.id} className="resource-load-row">
+              <div className="resource-load-label" title={`${resource.name} (${resource.capacity_per_week}h / ${resource.working_days_per_week}d)`}>
+                <span className="res-load-name">{resource.name}</span>
+                <span className="res-load-cap">{resource.capacity_per_week}h/w</span>
+              </div>
+              <div className="resource-load-cells">
+                {cells.map(cell => {
+                  const pct = Math.round(cell.load * 100);
+                  const level =
+                    pct === 0
+                      ? 'empty'
+                      : pct <= 85
+                        ? 'normal'
+                        : pct <= 100
+                          ? 'optimal'
+                          : pct <= 120
+                            ? 'tight'
+                            : 'overloaded';
+                  const tip =
+                    cell.active.length > 0
+                      ? `${resource.name} - ${cell.key}: ${pct}% (${cell.active.join(', ')})`
+                      : `${resource.name} - ${cell.key}: ${cell.isWorkDay ? `${pct}%` : 'Non-working day'}`;
+                  return (
+                    <div
+                      key={cell.key}
+                      className={`resource-load-cell ${!cell.isWorkDay ? 'non-working' : ''}`}
+                      style={{ width: colWidth }}
+                      title={tip}
+                    >
+                      {pct > 0 && (
+                        <div
+                          className={`resource-load-bar ${level}`}
+                          style={{ height: `${Math.min(100, Math.max(12, pct))}%` }}
+                        />
+                      )}
+                      {colWidth >= 45 && pct > 0 && (
+                        <span className={`resource-load-pct ${level}`}>{pct}%</span>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
 
       {hoveredTask && (
         <div

@@ -34,6 +34,7 @@ function App() {
   const [showJiraSettings, setShowJiraSettings] = useState(false);
   const [showWeekends, setShowWeekends] = useState(true);
   const [showCriticalOnly, setShowCriticalOnly] = useState(false);
+  const [showResourceLoad, setShowResourceLoad] = useState(true);
   const [editingTaskId, setEditingTaskId] = useState<number | null>(null);
   const [zoomLevel, setZoomLevel] = useState('day');
   const [searchQuery, setSearchQuery] = useState('');
@@ -797,34 +798,128 @@ function App() {
     }
   };
 
-  const splitTask = async (task: Task) => {
-    if (!activeProjectId || !task.assignee_id || !task.start_date || !task.end_date) return;
-    const halfEffort = task.effort_hours / 2;
-    const newEffort = Number((halfEffort * (1 + efficiencyLoss)).toFixed(2));
+  const splitTask = async (task: Task, overrideEffort?: number) => {
+    if (!activeProjectId || !task.start_date || !task.end_date || task.is_parent) return;
+    const totalEffort = Math.max(0, overrideEffort ?? task.effort_hours ?? 0);
+    const partEffort = Number(((totalEffort * (1 + efficiencyLoss)) / 2).toFixed(2));
+
+    // Pick another resource with the fewest assigned leaf hours, or create a helper
+    const otherResources = resources.filter(r => r.id !== task.assignee_id);
+    let targetResId = otherResources
+      .map(r => ({
+        id: r.id,
+        load: tasks
+          .filter(t => !t.is_parent && t.assignee_id === r.id)
+          .reduce((sum, t) => sum + (t.effort_hours || 0), 0),
+      }))
+      .sort((a, b) => a.load - b.load)[0]?.id;
+
     try {
-      await updateTaskDetails(task.id, { effort_hours: halfEffort }, false);
-      const newTask = await api<Task>(`/projects/${activeProjectId}/tasks`, {
-        method: 'POST',
-        params: {
-          title: `${task.title} (Split)`,
-          effort: newEffort,
-          start: task.start_date,
-          end: task.end_date,
-          parent_task_id: task.parent_task_id ?? undefined,
-        },
-      });
-      const otherRes = resources.find(r => r.id !== task.assignee_id);
-      let targetId = otherRes?.id;
-      if (!targetId) {
+      if (!targetResId) {
         const newP = await api<Resource>(`/projects/${activeProjectId}/resources`, {
           method: 'POST',
           params: { name: nextUniqueResourceName('New Helper'), capacity: 40, days: 5 },
         });
-        targetId = newP.id;
+        targetResId = newP.id;
         setResources(prev => [...prev, newP]);
       }
-      await updateTaskDetails(newTask.id, { assignee_id: targetId }, true);
-      showToast('Task split into two parallel tasks.', 'success');
+
+      const partMatch = task.title.match(/^(.*?)\s*\(Part\s+(\d+)\)$/i);
+      if (partMatch && task.parent_task_id) {
+        // Already a split sub-task: reduce this part and add a sibling part under the same parent
+        const baseTitle = partMatch[1].trim();
+        const siblingNums = tasks
+          .filter(t => t.parent_task_id === task.parent_task_id)
+          .map(t => {
+            const m = t.title.match(/\(Part\s+(\d+)\)$/i);
+            return m ? parseInt(m[1], 10) : 0;
+          });
+        const nextPartNum = Math.max(2, ...siblingNums) + 1;
+
+        await api(`/tasks/${task.id}`, { method: 'PUT', json: { effort_hours: partEffort } });
+        const newPart = await api<Task>(`/projects/${activeProjectId}/tasks`, {
+          method: 'POST',
+          params: {
+            title: `${baseTitle} (Part ${nextPartNum})`,
+            effort: partEffort,
+            start: task.start_date,
+            end: task.end_date,
+            parent_task_id: task.parent_task_id,
+          },
+        });
+        await api(`/tasks/${newPart.id}`, {
+          method: 'PUT',
+          json: {
+            assignee_id: targetResId,
+            fixed_variable: task.fixed_variable,
+            status: task.status ?? 'TODO',
+          },
+        });
+        setEditingTaskId(null);
+        await refreshTasks(activeProjectId);
+        focusTaskInGantt(newPart.id, true);
+        showToast(
+          `Split into Part ${nextPartNum} (${partEffort}h each, +${Math.round(efficiencyLoss * 100)}% overhead).`,
+          'success'
+        );
+      } else {
+        // Convert this task into a parent container with 2 parallel sub-tasks (Part 1 & Part 2)
+        const part1 = await api<Task>(`/projects/${activeProjectId}/tasks`, {
+          method: 'POST',
+          params: {
+            title: `${task.title} (Part 1)`,
+            effort: partEffort,
+            start: task.start_date,
+            end: task.end_date,
+            parent_task_id: task.id,
+          },
+        });
+        await api(`/tasks/${part1.id}`, {
+          method: 'PUT',
+          json: {
+            assignee_id: task.assignee_id ?? null,
+            fixed_variable: task.fixed_variable,
+            status: task.status ?? 'TODO',
+          },
+        });
+
+        const part2 = await api<Task>(`/projects/${activeProjectId}/tasks`, {
+          method: 'POST',
+          params: {
+            title: `${task.title} (Part 2)`,
+            effort: partEffort,
+            start: task.start_date,
+            end: task.end_date,
+            parent_task_id: task.id,
+          },
+        });
+        await api(`/tasks/${part2.id}`, {
+          method: 'PUT',
+          json: {
+            assignee_id: targetResId,
+            fixed_variable: task.fixed_variable,
+            status: task.status ?? 'TODO',
+          },
+        });
+
+        await api(`/tasks/${task.id}`, {
+          method: 'PUT',
+          json: { assignee_id: null, is_expanded: 1 },
+        });
+
+        setCollapsedParents(prev => {
+          const next = new Set(prev);
+          next.delete(task.id);
+          return next;
+        });
+        setEditingTaskId(null);
+        await refreshTasks(activeProjectId);
+        focusTaskInGantt(task.id, true);
+        showToast(
+          `Split "${task.title}" into 2 linked sub-tasks (${partEffort}h each, +${Math.round(efficiencyLoss * 100)}% overhead).`,
+          'success'
+        );
+      }
     } catch (e) {
       showToast(errorMessage(e), 'error');
     }
@@ -982,7 +1077,7 @@ function App() {
           onLink={predId => linkTasks(predId, editingTask.id, 1)}
           onUnlink={predId => unlinkTask(editingTask.id, predId)}
           onEnforce={(predId, enforced) => updateDependencyEnforcement(editingTask.id, predId, enforced)}
-          onSplit={() => splitTask(editingTask)}
+          onSplit={overrideEffort => splitTask(editingTask, overrideEffort)}
           onDelete={() => deleteTask(editingTask.id)}
           onClose={() => setEditingTaskId(null)}
         />
@@ -1114,6 +1209,14 @@ function App() {
                     onChange={e => setShowCriticalOnly(e.target.checked)}
                   />{' '}
                   Critical Path
+                </label>
+                <label style={{ fontSize: '0.75rem', display: 'flex', alignItems: 'center' }}>
+                  <input
+                    type="checkbox"
+                    checked={showResourceLoad}
+                    onChange={e => setShowResourceLoad(e.target.checked)}
+                  />{' '}
+                  Resource Load
                 </label>
                 <button
                   className="zoom-btn"
@@ -1294,6 +1397,7 @@ function App() {
             <section className="gantt-view" ref={ganttRef} onScroll={syncScroll}>
               <GanttChart
                 tasks={visibleTasks}
+                allTasks={tasks}
                 resources={resources}
                 projectDeadline={activeProject?.deadline}
                 scrollToTodayTrigger={scrollToTodayTrigger}
@@ -1307,6 +1411,7 @@ function App() {
                 onZoomChange={setZoomLevel}
                 showWeekends={showWeekends}
                 showCriticalOnly={showCriticalOnly}
+                showResourceLoad={showResourceLoad}
                 dependencies={visibleTasks.flatMap(t => t.dependencies || [])}
               />
             </section>

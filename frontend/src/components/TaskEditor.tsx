@@ -11,7 +11,7 @@ interface Props {
   onLink: (predId: number) => void;
   onUnlink: (predId: number) => void;
   onEnforce: (predId: number, enforced: number) => void;
-  onSplit: () => void;
+  onSplit: (overrideEffort?: number) => void;
   onDelete: () => void;
   onClose: () => void;
 }
@@ -325,13 +325,20 @@ export function TaskEditor({
           </div>
         )}
 
-        {task.fixed_variable === 'time' && task.is_illegal && (
+        {!locked && (task.is_illegal || task.stress > 1.0) && (
           <div className="split-task-box">
             <p style={{ fontSize: '0.8rem', marginBottom: '8px' }}>
-              <b>Planning Alert:</b> This task cannot be finished in time. Consider splitting it.
+              <b>Planning Alert:</b> This task is overloaded ({Math.round((task.stress || 0) * 100)}%). Split it into 2
+              grouped sub-tasks across team members:
             </p>
-            <button className="split-btn" onClick={onSplit}>
-              Split Task (+{(efficiencyLoss * 100).toFixed(0)}%)
+            <button
+              className="split-btn"
+              onClick={() => {
+                const parsed = parseFloat(effort);
+                onSplit(!Number.isNaN(parsed) && parsed >= 0 ? parsed : undefined);
+              }}
+            >
+              Split Task (+{(efficiencyLoss * 100).toFixed(0)}% overhead)
             </button>
           </div>
         )}
