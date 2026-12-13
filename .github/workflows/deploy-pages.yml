@@ -32,6 +32,10 @@ jobs:
         working-directory: frontend
         run: npm ci
 
+      - name: Run browser engine tests
+        working-directory: frontend
+        run: npm test
+
       - name: Build standalone browser app
         working-directory: frontend
         env:

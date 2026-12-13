@@ -1,0 +1,6 @@
+name = "triangleplanner-jira-proxy"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+
+[vars]
+ALLOWED_ORIGINS = "https://wheener.github.io,http://localhost:5173"

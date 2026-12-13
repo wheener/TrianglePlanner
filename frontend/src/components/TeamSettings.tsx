@@ -10,6 +10,7 @@ interface Props {
   onUpdate: (id: number, updates: Partial<Omit<Resource, 'id'>>) => Promise<void>;
   onAdd: () => void;
   onDelete: (id: number) => void;
+  onExportAll?: () => void;
   onResetWorkspace?: () => void;
   onClose: () => void;
 }
@@ -80,6 +81,7 @@ export function TeamSettings({
   onUpdate,
   onAdd,
   onDelete,
+  onExportAll,
   onResetWorkspace,
   onClose,
 }: Props) {
@@ -272,16 +274,27 @@ export function TeamSettings({
           </button>
         </div>
         <div className="modal-actions">
-          {onResetWorkspace && (
-            <button
-              className="secondary-btn"
-              onClick={onResetWorkspace}
-              style={{ marginRight: 'auto', color: 'var(--danger-color)', borderColor: '#fecaca' }}
-              title="Clear browser storage and restore Demo Project"
-            >
-              Reset Browser Data
-            </button>
-          )}
+          <div style={{ display: 'flex', gap: '8px', marginRight: 'auto' }}>
+            {onExportAll && (
+              <button
+                className="secondary-btn"
+                onClick={onExportAll}
+                title="Download all projects in one JSON backup file"
+              >
+                Export All Projects
+              </button>
+            )}
+            {onResetWorkspace && (
+              <button
+                className="secondary-btn"
+                onClick={onResetWorkspace}
+                style={{ color: 'var(--danger-color)', borderColor: '#fecaca' }}
+                title="Clear browser storage and restore Demo Project"
+              >
+                Reset Browser Data
+              </button>
+            )}
+          </div>
           <button className="primary-btn" onClick={onClose}>
             Done
           </button>

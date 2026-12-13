@@ -650,6 +650,28 @@ function App() {
     }
   };
 
+  const exportAllProjectsJson = async () => {
+    if (projects.length === 0) return;
+    try {
+      const exports = await Promise.all(projects.map(p => api<Record<string, unknown>>(`/projects/${p.id}/export`)));
+      const bundle = {
+        version: 2,
+        exported_at: new Date().toISOString(),
+        projects: exports,
+      };
+      const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `TrianglePlanner_workspace_backup.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      showToast(`Exported all ${projects.length} projects.`, 'success');
+    } catch (e) {
+      showToast(errorMessage(e), 'error');
+    }
+  };
+
   const exportProjectCsv = () => {
     if (!activeProject) return;
     const resMap = new Map(resources.map(r => [r.id, r.name]));
@@ -686,11 +708,24 @@ function App() {
     if (!file) return;
     try {
       const text = await file.text();
-      const payload = JSON.parse(text);
-      const created = await api<Project>('/projects/import', { method: 'POST', json: payload });
-      setProjects(prev => [...prev, created]);
-      setActiveProjectId(created.id);
-      showToast(`Imported "${created.name}".`, 'success');
+      const payload = JSON.parse(text) as Record<string, unknown>;
+      if (Array.isArray(payload?.projects)) {
+        const createdList: Project[] = [];
+        for (const entry of payload.projects) {
+          const created = await api<Project>('/projects/import', { method: 'POST', json: entry });
+          createdList.push(created);
+        }
+        if (createdList.length > 0) {
+          setProjects(prev => [...prev, ...createdList]);
+          setActiveProjectId(createdList[createdList.length - 1].id);
+          showToast(`Imported ${createdList.length} projects.`, 'success');
+        }
+      } else {
+        const created = await api<Project>('/projects/import', { method: 'POST', json: payload });
+        setProjects(prev => [...prev, created]);
+        setActiveProjectId(created.id);
+        showToast(`Imported "${created.name}".`, 'success');
+      }
     } catch (err) {
       showToast(`Import failed: ${errorMessage(err)}`, 'error');
     }
@@ -913,6 +948,7 @@ function App() {
           onUpdate={updateResourceData}
           onAdd={() => addResource('New Team Member')}
           onDelete={deleteResource}
+          onExportAll={projects.length > 0 ? exportAllProjectsJson : undefined}
           onResetWorkspace={IS_STANDALONE ? handleResetWorkspace : undefined}
           onClose={() => setShowSettings(false)}
         />
