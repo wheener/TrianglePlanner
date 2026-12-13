@@ -177,7 +177,6 @@ function App() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.key.toLowerCase() !== 'z') return;
       const target = e.target as HTMLElement | null;
       const isEditingField =
         target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable);
@@ -189,14 +188,34 @@ function App() {
         showNewProjectModal ||
         reassignModalTarget !== null;
       if (isEditingField || modalOpen) return;
-      if (undoStackRef.current.length > 0) {
+
+      const key = e.key.toLowerCase();
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && key === 'z') {
+        if (undoStackRef.current.length > 0) {
+          e.preventDefault();
+          performUndo();
+        }
+        return;
+      }
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+      if (key === 't') {
         e.preventDefault();
-        performUndo();
+        setScrollToTodayTrigger(n => n + 1);
+      } else if (key === 'n') {
+        e.preventDefault();
+        openCreateTaskModal(null);
+      } else if (key === 'l') {
+        e.preventDefault();
+        setShowResourceLoad(v => !v);
+      } else if (key === 'w') {
+        e.preventDefault();
+        setShowWeekends(v => !v);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [performUndo, editingTaskId, createTaskModal, showSettings, showJiraSettings, showNewProjectModal, reassignModalTarget]);
+  }, [performUndo, editingTaskId, createTaskModal, showSettings, showJiraSettings, showNewProjectModal, reassignModalTarget, activeProjectId, activeProject, tasks]);
 
   const refreshTasks = useCallback(async (projectId: number) => {
     const seq = ++reqSeqRef.current;
@@ -1372,7 +1391,7 @@ function App() {
                 <button
                   className="toolbar-action-btn"
                   onClick={() => setScrollToTodayTrigger(n => n + 1)}
-                  title="Scroll timeline to Today"
+                  title="Scroll timeline to Today (Shortcut: T)"
                 >
                   Today
                 </button>
@@ -1538,10 +1557,16 @@ function App() {
                         <div style={{ width: '18px', flexShrink: 0 }} />
                       )}
 
-                      <span
-                        className={`status-dot ${(task.status ?? 'TODO').toLowerCase()}`}
-                        title={`Status: ${task.status ?? 'TODO'}`}
-                      />
+                      {!task.is_parent && (task.effort_hours || 0) === 0 ? (
+                        <span className="milestone-icon" title="Milestone (0h effort)">
+                          ◆
+                        </span>
+                      ) : (
+                        <span
+                          className={`status-dot ${(task.status ?? 'TODO').toLowerCase()}`}
+                          title={`Status: ${task.status ?? 'TODO'}`}
+                        />
+                      )}
 
                       <span
                         className="task-name-text"

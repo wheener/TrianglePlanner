@@ -671,7 +671,8 @@ export const GanttChart: React.FC<GanttChartProps> = ({
               preview?.end ?? (childShift ? format(addDays(parseISO(eKey), childShift), 'yyyy-MM-dd') : eKey);
             const left = getDatePosition(displayStart);
             const width = getTaskWidth(displayStart, displayEnd);
-            const isOffLeft = viewport.clientWidth > 0 && left + width < viewport.scrollLeft + 8;
+            const isMilestone = !task.is_parent && (task.effort_hours || 0) === 0;
+            const isOffLeft = viewport.clientWidth > 0 && left + (isMilestone ? 22 : width) < viewport.scrollLeft + 8;
             const isOffRight = viewport.clientWidth > 0 && left > viewport.scrollLeft + viewport.clientWidth - 8;
 
             return (
@@ -697,10 +698,10 @@ export const GanttChart: React.FC<GanttChartProps> = ({
                   </button>
                 )}
                 <div
-                  className={`task-bar ${task.is_parent ? 'parent-bar' : ''} ${task.stress > 1.1 ? 'stressed' : ''} ${task.is_illegal ? 'illegal' : ''} ${task.is_critical ? 'critical' : ''} ${highlightedTaskId === task.id ? 'highlighted' : ''}`}
+                  className={`task-bar ${task.is_parent ? 'parent-bar' : ''} ${isMilestone ? 'milestone-bar' : ''} ${task.stress > 1.1 ? 'stressed' : ''} ${task.is_illegal ? 'illegal' : ''} ${task.is_critical ? 'critical' : ''} ${highlightedTaskId === task.id ? 'highlighted' : ''}`}
                   style={{
-                    left: `${left}px`,
-                    width: `${width}px`,
+                    left: `${isMilestone ? left + colWidth / 2 - 11 : left}px`,
+                    width: `${isMilestone ? 22 : width}px`,
                     opacity: showCriticalOnly && !task.is_critical ? 0.3 : 1,
                   }}
                   data-task-id={task.id}
@@ -722,32 +723,41 @@ export const GanttChart: React.FC<GanttChartProps> = ({
                   }}
                   onMouseLeave={() => setHoveredTask(null)}
                 >
-                  <div className="daily-progress-container">
-                    {zoomLevel === 'day' &&
-                      !task.is_parent &&
-                      eachDayOfInterval({ start: parseISO(displayStart), end: parseISO(displayEnd) }).map(day => {
-                        const dateStr = format(day, 'yyyy-MM-dd');
-                        const allocation = task.daily_allocations?.[dateStr] || 0;
-                        if (!showWeekends && (day.getDay() === 0 || day.getDay() === 6)) return null;
-                        return (
-                          <div
-                            key={dateStr}
-                            className={`progress-day ${allocation === 0 ? 'halted' : ''}`}
-                            style={{
-                              width: colWidth,
-                              height: `${allocation * 100}%`,
-                            }}
-                          />
-                        );
-                      })}
-                  </div>
-                  <span className="task-label">{width > 60 ? task.title : ''}</span>
+                  {isMilestone ? (
+                    <>
+                      <div className="milestone-diamond" />
+                      <span className="milestone-label">{task.title}</span>
+                    </>
+                  ) : (
+                    <>
+                      <div className="daily-progress-container">
+                        {zoomLevel === 'day' &&
+                          !task.is_parent &&
+                          eachDayOfInterval({ start: parseISO(displayStart), end: parseISO(displayEnd) }).map(day => {
+                            const dateStr = format(day, 'yyyy-MM-dd');
+                            const allocation = task.daily_allocations?.[dateStr] || 0;
+                            if (!showWeekends && (day.getDay() === 0 || day.getDay() === 6)) return null;
+                            return (
+                              <div
+                                key={dateStr}
+                                className={`progress-day ${allocation === 0 ? 'halted' : ''}`}
+                                style={{
+                                  width: colWidth,
+                                  height: `${allocation * 100}%`,
+                                }}
+                              />
+                            );
+                          })}
+                      </div>
+                      <span className="task-label">{width > 60 ? task.title : ''}</span>
+                    </>
+                  )}
                   <div
                     className="link-handle"
                     onMouseDown={e => handleMouseDown(e, task.id, 'link', sKey, eKey)}
                     title="Drag to link"
                   />
-                  {!task.is_parent && (
+                  {!task.is_parent && !isMilestone && (
                     <>
                       <div
                         className="resize-handle start"

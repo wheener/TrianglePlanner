@@ -15,11 +15,11 @@ TrianglePlanner runs directly in the browser with **no backend required**:
 - **Reset:** Restore the starter Demo Project anytime under **Project & Team Settings -> Reset Browser Data**
 
 ### Features
-- Interactive Gantt chart with drag, resize, zoom, pan, and visual dependency linking
-- Automatic Critical Path calculation, daily capacity allocation, and overload warnings
-- Multi-project tabs, sub-task nesting with roll-ups, and Undo (`Ctrl+Z`)
-- Off-screen task jump indicators and click-to-create on empty timeline areas
-- Prepared Jira settings UI (live Jira sync requires a proxy/backend due to Jira CORS)
+- Interactive Gantt chart with drag, resize, zoom, pan, milestones (`0h` tasks), and visual dependency linking
+- Automatic Critical Path calculation, daily capacity allocation, and docked Resource Load over time panel
+- Multi-project tabs, sub-task nesting with draggable parent bars, grouped Task Splitting, and Undo (`Ctrl+Z`)
+- Off-screen task jump indicators, custom right-click context menu, and keyboard shortcuts (`N` new task, `T` today, `L` resource load, `W` weekends)
+- Prepared Jira settings UI (see Cloudflare Worker setup below for live Jira sync on GitHub Pages)
 
 ---
 
@@ -36,6 +36,21 @@ Open http://localhost:5173 in your browser.
 
 ### Production Build (GitHub Pages)
 GitHub Actions ([.github/workflows/deploy-pages.yml](.github/workflows/deploy-pages.yml)) automatically builds and deploys `frontend/` on every push to `main`.
+
+---
+
+## Optional: Live Jira Sync on GitHub Pages (Cloudflare Worker)
+
+Jira Cloud blocks direct browser requests from GitHub Pages via CORS. A minimal proxy is prepared in `jira-worker/`:
+
+1. Create a free Cloudflare account at https://dash.cloudflare.com
+2. Deploy the worker once from `jira-worker/`:
+   ```powershell
+   cd jira-worker
+   npx wrangler login
+   npx wrangler deploy
+   ```
+3. Note the deployed `*.workers.dev` URL (and adjust `ALLOWED_ORIGINS` in `jira-worker/wrangler.toml` if using a custom domain)
 
 ---
 

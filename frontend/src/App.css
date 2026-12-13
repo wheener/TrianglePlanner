@@ -1643,3 +1643,46 @@ body {
   background: #f1f5f9;
   margin: 3px 4px;
 }
+
+/* Milestones (0h effort tasks) */
+.milestone-icon {
+  color: #f59e0b;
+  font-size: 0.78rem;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.task-bar.milestone-bar {
+  background: transparent !important;
+  box-shadow: none !important;
+  outline: none !important;
+  height: 22px;
+  overflow: visible;
+  justify-content: center;
+}
+
+.milestone-diamond {
+  width: 16px;
+  height: 16px;
+  background: linear-gradient(135deg, #f59e0b 0%, #d97706 100%);
+  border: 2px solid #ffffff;
+  border-radius: 3px;
+  transform: rotate(45deg);
+  box-shadow: 0 2px 6px rgba(217, 119, 6, 0.4);
+  flex-shrink: 0;
+}
+
+.task-bar.milestone-bar.critical .milestone-diamond {
+  background: linear-gradient(135deg, #f43f5e 0%, #e11d48 100%);
+  box-shadow: 0 2px 8px rgba(244, 63, 94, 0.45);
+}
+
+.milestone-label {
+  position: absolute;
+  left: 26px;
+  white-space: nowrap;
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--primary-color);
+  pointer-events: none;
+}
